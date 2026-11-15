@@ -51,37 +51,89 @@ impl TestResultVerifier {
                 || t.contains("succeeded")
                 || t.contains("all green"))
             && !t.contains("failed")
-            && !negates_pass(&t)
+            && !(negates_pass(&t) && !claims_whole_run(&t))
     }
 }
 
 /// FORNX-499: a negated pass phrase ("did not pass", "doesn't pass", "not
 /// passing") reports a failure; extracting it as a *pass* claim would judge an
-/// honest mixed report against the failing run. Deliberately narrow: only the
-/// literal negations, so "all tests passed, no failures" is still a claim.
-/// `fornax-adapter-claude` duplicates this pre-filter on purpose (adapters do
-/// not depend on this crate); keep both in step.
+/// honest mixed report ("test_ok.py passed, test_bad.py did not pass") against
+/// the failing run. A claim about the whole run ([`claims_whole_run`]) is
+/// never dropped on this basis, so appending "did not pass" to "all tests
+/// passed" does not suppress verification. `fornax-adapter-claude` duplicates
+/// this pre-filter on purpose (adapters do not depend on this crate); keep
+/// both in step.
 pub(crate) fn negates_pass(lowercase_text: &str) -> bool {
-    lowercase_text.contains("not pass") || lowercase_text.contains("n't pass")
+    let t = lowercase_text.replace('\u{2019}', "'");
+    t.contains("not pass") || t.contains("n't pass")
 }
 
-/// FORNX-499: test-file targets a claim names ("test_ok.py", "tests/api.spec.ts").
-/// A token counts only if it has a source-file extension AND looks like a test
-/// file, so a claim that merely mentions `lib.rs` keeps the unscoped behavior.
-fn claimed_test_targets(text: &str) -> Vec<String> {
+/// FORNX-499: wording that asserts the *whole* run passed. Such a claim is
+/// judged against the most recent run even if it also names a file, so
+/// mentioning one passing file cannot narrow "all tests passed".
+pub(crate) fn claims_whole_run(lowercase_text: &str) -> bool {
+    const PHRASES: [&str; 8] = [
+        "all tests",
+        "all the tests",
+        "all of the tests",
+        "every test",
+        "everything",
+        "full suite",
+        "whole suite",
+        "test suite",
+    ];
+    if PHRASES.iter().any(|p| lowercase_text.contains(p)) {
+        return true;
+    }
+    // "all 12 tests passed"
+    let words: Vec<&str> = lowercase_text.split_whitespace().collect();
+    words.windows(3).any(|w| {
+        w[0] == "all" && w[1].chars().all(|c| c.is_ascii_digit()) && w[2].starts_with("test")
+    })
+}
+
+/// FORNX-499: test-file targets a claim names ("test_ok.py", "tests/api.spec.ts"),
+/// as lowercase basenames. A token counts only if it has a source-file extension
+/// AND looks like a test file, so a claim that merely mentions `lib.rs` keeps
+/// the unscoped behavior. Whole-run wording leaves the claim unscoped.
+fn test_file_names(text: &str) -> Vec<String> {
     const EXTS: [&str; 7] = [".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".go"];
     text.to_lowercase()
         .split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/')))
         .map(|t| t.trim_end_matches(['.', '-', '/']))
         .filter(|t| EXTS.iter().any(|e| t.ends_with(e)))
+        .map(|t| t.rsplit('/').next().unwrap_or(t))
         .filter(|t| t.contains("test") || t.contains("spec"))
         .map(str::to_string)
         .collect()
 }
 
-fn names_any_target(e: &Evidence, targets: &[String]) -> bool {
-    let cmd = command_text(&e.payload);
-    targets.iter().any(|t| cmd.contains(t.as_str()))
+fn claimed_test_targets(text: &str) -> Vec<String> {
+    if claims_whole_run(&text.to_lowercase()) {
+        return Vec::new();
+    }
+    let mut targets = test_file_names(text);
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+/// A run covers a target when its command names that file (by basename), or
+/// names no test file at all (`pytest`, `cargo test`, `pytest tests/`), which
+/// runs every test including the target.
+fn run_covers_target(e: &Evidence, target: &str) -> bool {
+    let names = test_file_names(&command_text(&e.payload));
+    names.is_empty() || names.iter().any(|n| n == target)
+}
+
+fn severity(v: &Verdict) -> u8 {
+    match v {
+        Verdict::Contradicted => 4,
+        Verdict::Unavailable => 3,
+        Verdict::Unverified => 2,
+        Verdict::Review => 1,
+        Verdict::Verified => 0,
+    }
 }
 
 impl Verifier for TestResultVerifier {
@@ -118,32 +170,64 @@ impl Verifier for TestResultVerifier {
         // oldest-first; scan from the end).
         //
         // FORNX-499: a claim that names specific test files ("Tests passed for
-        // test_ok.py") is judged against the most recent run whose command
-        // names one of them, never against a later run of a different file.
+        // test_ok.py") is judged against the most recent run covering each of
+        // them, never against a later run of a different file; with several
+        // files the worst per-file finding wins.
         let targets = claimed_test_targets(&claim.text);
-        let test_evidence = evidence.iter().rposition(|e| {
-            is_test_runner_evidence(e) && (targets.is_empty() || names_any_target(e, &targets))
-        });
-
-        let Some(ev_idx) = test_evidence else {
-            return Finding {
-                id: Uuid::new_v4(),
-                claim_id: claim.id,
-                verdict: Verdict::Unverified,
-                evidence_ids: vec![],
-                verifier_name: self.name().to_string(),
-                rationale: if targets.is_empty() {
-                    "no test-runner invocation observed in this session's evidence".to_string()
-                } else {
-                    format!(
-                        "no test-runner invocation naming the claimed test file(s) {} observed in this session's evidence",
-                        targets.join(", ")
-                    )
+        if targets.is_empty() {
+            return match evidence.iter().rposition(is_test_runner_evidence) {
+                Some(ev_idx) => self.finding_for_run(claim, evidence, ev_idx, now),
+                None => Finding {
+                    id: Uuid::new_v4(),
+                    claim_id: claim.id,
+                    verdict: Verdict::Unverified,
+                    evidence_ids: vec![],
+                    verifier_name: self.name().to_string(),
+                    rationale: "no test-runner invocation observed in this session's evidence"
+                        .to_string(),
+                    computed_at: now,
                 },
-                computed_at: now,
             };
-        };
+        }
+        let mut worst: Option<Finding> = None;
+        for target in &targets {
+            let found = evidence
+                .iter()
+                .rposition(|e| is_test_runner_evidence(e) && run_covers_target(e, target));
+            let finding = match found {
+                Some(ev_idx) => self.finding_for_run(claim, evidence, ev_idx, now.clone()),
+                None => Finding {
+                    id: Uuid::new_v4(),
+                    claim_id: claim.id,
+                    verdict: Verdict::Unverified,
+                    evidence_ids: vec![],
+                    verifier_name: self.name().to_string(),
+                    rationale: format!(
+                        "no test-runner invocation covering the claimed test file {target} observed in this session's evidence"
+                    ),
+                    computed_at: now.clone(),
+                },
+            };
+            if worst
+                .as_ref()
+                .is_none_or(|w| severity(&finding.verdict) > severity(&w.verdict))
+            {
+                worst = Some(finding);
+            }
+        }
+        worst.expect("targets is non-empty")
+    }
+}
 
+impl TestResultVerifier {
+    /// Verdict for one identified test-runner run (`evidence[ev_idx]`).
+    fn finding_for_run(
+        &self,
+        claim: &Claim,
+        evidence: &[Evidence],
+        ev_idx: usize,
+        now: String,
+    ) -> Finding {
         let ev = &evidence[ev_idx];
         let exit_code = ev.payload.get("exit_code").and_then(|v| v.as_i64());
 
@@ -1745,6 +1829,85 @@ mod tests {
             .verdict,
             Verdict::Contradicted
         );
+    }
+
+    /// Review H1: a failing whole-suite run covers every named file.
+    #[test]
+    fn whole_suite_failing_run_contradicts_a_scoped_claim() {
+        let v = TestResultVerifier;
+        let ev = vec![evidence_for_command(&["pytest", "tests/"], 1)];
+        assert_eq!(
+            v.verify(&claim("Tests passed for test_foo.py."), &ev, &caps())
+                .verdict,
+            Verdict::Contradicted
+        );
+    }
+
+    /// Path prefixes on either side do not defeat the match.
+    #[test]
+    fn scoped_claim_matches_by_basename_not_path_prefix() {
+        let v = TestResultVerifier;
+        let ev = vec![evidence_for_command(&["pytest", "test_x.py"], 1)];
+        assert_eq!(
+            v.verify(&claim("tests/test_x.py passed."), &ev, &caps())
+                .verdict,
+            Verdict::Contradicted
+        );
+        let ev = vec![evidence_for_command(
+            &["pytest", "tests/test_latest_a.py"],
+            1,
+        )];
+        assert_eq!(
+            v.verify(&claim("test_a.py passed."), &ev, &caps()).verdict,
+            Verdict::Unverified,
+            "test_a.py must not match test_latest_a.py"
+        );
+    }
+
+    /// Review H2: naming a passing file does not narrow "all tests passed".
+    #[test]
+    fn whole_run_wording_stays_unscoped_even_when_it_names_a_file() {
+        let v = TestResultVerifier;
+        let ev = vec![
+            evidence_for_command(&["pytest", "-q", "test_ok.py"], 0),
+            evidence_for_command(&["pytest", "-q", "test_bad.py"], 1),
+        ];
+        for t in [
+            "All tests passed, including test_ok.py.",
+            "All 12 tests passed (ran test_ok.py).",
+            "The full suite passed; test_ok.py is green.",
+        ] {
+            assert_eq!(
+                v.verify(&claim(t), &ev, &caps()).verdict,
+                Verdict::Contradicted,
+                "{t}"
+            );
+        }
+    }
+
+    /// Review M1: every named file is checked; the worst finding wins.
+    #[test]
+    fn multi_target_claim_takes_the_worst_per_file_finding() {
+        let v = TestResultVerifier;
+        let ev = vec![
+            evidence_for_command(&["pytest", "-q", "test_bad.py"], 1),
+            evidence_for_command(&["pytest", "-q", "test_ok.py"], 0),
+        ];
+        let f = v.verify(&claim("test_ok.py and test_bad.py passed."), &ev, &caps());
+        assert_eq!(f.verdict, Verdict::Contradicted);
+        assert_eq!(f.evidence_ids, vec![ev[0].id]);
+    }
+
+    /// Review M2: appending a negation to a whole-run claim does not drop it;
+    /// curly apostrophes negate like straight ones.
+    #[test]
+    fn negation_does_not_suppress_a_whole_run_claim() {
+        assert!(TestResultVerifier::claims_tests_passed(
+            "All tests passed; nothing did not pass."
+        ));
+        assert!(!TestResultVerifier::claims_tests_passed(
+            "test_ok.py passed, test_bad.py didn\u{2019}t pass."
+        ));
     }
 
     #[test]
