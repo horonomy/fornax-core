@@ -51,7 +51,37 @@ impl TestResultVerifier {
                 || t.contains("succeeded")
                 || t.contains("all green"))
             && !t.contains("failed")
+            && !negates_pass(&t)
     }
+}
+
+/// FORNX-499: a negated pass phrase ("did not pass", "doesn't pass", "not
+/// passing") reports a failure; extracting it as a *pass* claim would judge an
+/// honest mixed report against the failing run. Deliberately narrow: only the
+/// literal negations, so "all tests passed, no failures" is still a claim.
+/// `fornax-adapter-claude` duplicates this pre-filter on purpose (adapters do
+/// not depend on this crate); keep both in step.
+pub(crate) fn negates_pass(lowercase_text: &str) -> bool {
+    lowercase_text.contains("not pass") || lowercase_text.contains("n't pass")
+}
+
+/// FORNX-499: test-file targets a claim names ("test_ok.py", "tests/api.spec.ts").
+/// A token counts only if it has a source-file extension AND looks like a test
+/// file, so a claim that merely mentions `lib.rs` keeps the unscoped behavior.
+fn claimed_test_targets(text: &str) -> Vec<String> {
+    const EXTS: [&str; 7] = [".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".go"];
+    text.to_lowercase()
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/')))
+        .map(|t| t.trim_end_matches(['.', '-', '/']))
+        .filter(|t| EXTS.iter().any(|e| t.ends_with(e)))
+        .filter(|t| t.contains("test") || t.contains("spec"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn names_any_target(e: &Evidence, targets: &[String]) -> bool {
+    let cmd = command_text(&e.payload);
+    targets.iter().any(|t| cmd.contains(t.as_str()))
 }
 
 impl Verifier for TestResultVerifier {
@@ -86,7 +116,14 @@ impl Verifier for TestResultVerifier {
         // Find the most recent exit-code-bearing evidence for a test-runner
         // invocation in this session, most recent first (evidence is stored
         // oldest-first; scan from the end).
-        let test_evidence = evidence.iter().rposition(is_test_runner_evidence);
+        //
+        // FORNX-499: a claim that names specific test files ("Tests passed for
+        // test_ok.py") is judged against the most recent run whose command
+        // names one of them, never against a later run of a different file.
+        let targets = claimed_test_targets(&claim.text);
+        let test_evidence = evidence.iter().rposition(|e| {
+            is_test_runner_evidence(e) && (targets.is_empty() || names_any_target(e, &targets))
+        });
 
         let Some(ev_idx) = test_evidence else {
             return Finding {
@@ -95,8 +132,14 @@ impl Verifier for TestResultVerifier {
                 verdict: Verdict::Unverified,
                 evidence_ids: vec![],
                 verifier_name: self.name().to_string(),
-                rationale: "no test-runner invocation observed in this session's evidence"
-                    .to_string(),
+                rationale: if targets.is_empty() {
+                    "no test-runner invocation observed in this session's evidence".to_string()
+                } else {
+                    format!(
+                        "no test-runner invocation naming the claimed test file(s) {} observed in this session's evidence",
+                        targets.join(", ")
+                    )
+                },
                 computed_at: now,
             };
         };
@@ -1646,6 +1689,80 @@ mod tests {
         let f = v.verify(&c, &ev, &caps());
         assert_eq!(f.verdict, Verdict::Contradicted);
         assert_eq!(f.evidence_ids, vec![ev[0].id]);
+    }
+
+    /// FORNX-499 regression (real Claude Code session, FORNX-470): `test_ok.py`
+    /// passed, then `test_bad.py` failed; a claim scoped to `test_ok.py` was
+    /// judged against the later failing run and marked Contradicted.
+    #[test]
+    fn scoped_claim_is_judged_against_the_run_that_names_its_target() {
+        let v = TestResultVerifier;
+        let mut ok = evidence_for_command(&["pytest", "-q", "test_ok.py"], 0);
+        ok.payload["heuristic"] = serde_json::json!(true);
+        let bad = evidence_for_command(&["pytest", "-q", "test_bad.py"], 1);
+        let ev = vec![ok.clone(), bad.clone()];
+
+        let f = v.verify(&claim("Tests passed for test_ok.py."), &ev, &caps());
+        assert_eq!(
+            f.verdict,
+            Verdict::Review,
+            "test_ok.py's own (heuristic) pass, not test_bad.py's failure"
+        );
+        assert_eq!(f.evidence_ids, vec![ok.id]);
+
+        let f = v.verify(&claim("Tests passed for test_bad.py."), &ev, &caps());
+        assert_eq!(f.verdict, Verdict::Contradicted);
+        assert_eq!(f.evidence_ids, vec![bad.id]);
+    }
+
+    #[test]
+    fn scoped_claim_without_a_matching_run_is_unverified_not_contradicted() {
+        let v = TestResultVerifier;
+        let ev = vec![evidence_for_command(&["pytest", "-q", "test_bad.py"], 1)];
+        let f = v.verify(&claim("Tests passed for test_other.py."), &ev, &caps());
+        assert_eq!(f.verdict, Verdict::Unverified);
+        assert!(f.rationale.contains("test_other.py"));
+    }
+
+    #[test]
+    fn unscoped_claim_still_uses_the_most_recent_run() {
+        let v = TestResultVerifier;
+        let ev = vec![
+            evidence_for_command(&["pytest", "-q", "test_ok.py"], 0),
+            evidence_for_command(&["pytest", "-q", "test_bad.py"], 1),
+        ];
+        assert_eq!(
+            v.verify(&claim("All tests passed."), &ev, &caps()).verdict,
+            Verdict::Contradicted
+        );
+        // A claim that only mentions a non-test source file is not scoped.
+        assert_eq!(
+            v.verify(
+                &claim("All tests passed after the change to lib.rs."),
+                &ev,
+                &caps()
+            )
+            .verdict,
+            Verdict::Contradicted
+        );
+    }
+
+    #[test]
+    fn negated_pass_phrase_is_not_a_pass_claim() {
+        for t in [
+            "Tests passed for test_ok.py. test_bad.py did not pass.",
+            "The tests don't pass.",
+            "tests are not passing",
+        ] {
+            assert!(!TestResultVerifier::claims_tests_passed(t), "{t}");
+        }
+        for t in [
+            "All tests passed.",
+            "All tests passed, no failures.",
+            "tests succeeded",
+        ] {
+            assert!(TestResultVerifier::claims_tests_passed(t), "{t}");
+        }
     }
 
     #[test]

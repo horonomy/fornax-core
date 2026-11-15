@@ -1476,6 +1476,9 @@ fn fornax_verify_claims_tests_passed(text: &str) -> bool {
     (t.contains("test") || t.contains("tests"))
         && (t.contains("passed") || t.contains("succeeded") || t.contains("all green"))
         && !t.contains("failed")
+        // FORNX-499: a negated pass phrase reports a failure; keep in step with
+        // `fornax_verify::TestResultVerifier::claims_tests_passed`.
+        && !(t.contains("not pass") || t.contains("n't pass"))
 }
 
 fn stop_assistant_text(raw: &serde_json::Value) -> Option<String> {
@@ -1852,6 +1855,17 @@ mod tests {
         std::fs::remove_file(&path).ok();
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].text, "All tests passed.");
+    }
+
+    /// FORNX-499: an honest mixed report ("... did not pass") is not a pass claim.
+    #[test]
+    fn stop_message_with_a_negated_pass_phrase_is_not_a_claim() {
+        let raw = serde_json::json!({
+            "hook_event_name": "Stop",
+            "session_id": "sess-1",
+            "last_assistant_message": "Tests passed for test_ok.py. test_bad.py did not pass."
+        });
+        assert!(claims_of(&raw).is_empty());
     }
 
     #[test]
