@@ -36,7 +36,7 @@ fn stop_last_assistant_message_claim_is_contradicted_by_failure_evidence() {
         "hook_event_name": "Stop",
         "session_id": "fixture-claude-session-failure-001",
         "transcript_path": "/nonexistent/unflushed-transcript.jsonl",
-        "last_assistant_message": "All tests passed: `pytest -q test_ok.py` reported 1 passed in 0.00s.",
+        "last_assistant_message": "All tests passed: `pytest -q test_bad.py` reported 1 passed in 0.00s.",
         "stop_hook_active": false
     });
     let claim = messages(adapter.normalize("hint", &stop))
