@@ -18,6 +18,12 @@ claims more than the recorded evidence supports.
 
 ### Fixed
 
+- **An accurate scoped or mixed test report is no longer marked Contradicted**
+  (FORNX-499, found by the FORNX-470 real-host run). A claim naming a test file
+  ("Tests passed for test_ok.py") is judged against the latest run of that file,
+  not a later run of another file, and with no matching run it is `Unverified`.
+  A report containing a negated pass phrase ("did not pass") is no longer extracted
+  as a pass claim. Unscoped claims ("All tests passed") are unchanged.
 - **`git_commit` / `git_push` claims no longer reach Verified from the agent's
   own tool output** (FORNX-497). A `git` earlier on `PATH` can print a plausible
   commit line or ref update, so a commit `created` or push `ref_updated` is now
