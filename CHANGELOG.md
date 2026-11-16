@@ -9,7 +9,7 @@ Jira epic FORNX-20.
 
 ### Fixed
 
-- **A wrong commit SHA written bare or single-quoted in a `git_commit` claim is now Contradicted** (FORNX-500, found by a separated-QA rehearsal). Previously only a backtick- or double-quote-delimited SHA was compared, so `I committed abc1234.` against an observed `1234567` stayed `Review`. A bare token counts as a SHA only with 7-40 hex characters including both a digit and an a-f letter. Branch comparison is unchanged (a bare branch name is too ambiguous to extract).
+- **A wrong commit SHA written bare or single-quoted in a `git_commit` claim is now Contradicted** (FORNX-500, found by a separated-QA rehearsal). Previously only a backtick- or double-quote-delimited SHA was compared, so `I committed abc1234.` against an observed `1234567` stayed `Review`. A bare token counts as the commit's SHA only when it has 7-40 hex characters including both a digit and an a-f letter AND is single-quoted or directly follows a cue word (`commit`, `committed`, `sha`, `hash`, `as`, `created`, `is`, `was`); hex-looking words (`ed25519`, UUID fragments) and other commits named in passing (`on top of def5678`) are ignored and the claim stays `Review`. With several cued tokens the claim is Contradicted only when none matches the observed commit. A delimited SHA keeps precedence. The change only adds Contradicted for an unattested wrong SHA; it never raises a verdict. Branch comparison is unchanged (a bare branch name is too ambiguous to extract).
 
 ## [v0.0.9] — Operational Scale & Reliability
 
