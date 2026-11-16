@@ -7,6 +7,10 @@ Jira epic FORNX-20.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A wrong commit SHA written bare or single-quoted in a `git_commit` claim is now Contradicted** (FORNX-500, found by a separated-QA rehearsal). Previously only a backtick- or double-quote-delimited SHA was compared, so `I committed abc1234.` against an observed `1234567` stayed `Review`. A bare token counts as a SHA only with 7-40 hex characters including both a digit and an a-f letter. Branch comparison is unchanged (a bare branch name is too ambiguous to extract).
+
 ## [v0.0.9] — Operational Scale & Reliability
 
 Stage 7A (epic FORNX-146). Full release notes, including the honest
