@@ -1107,7 +1107,10 @@ impl GitOperationVerifier {
             let after = &tail[len..];
             let single_quoted = before.ends_with('\'') && after.starts_with('\'');
             // A cue only counts when nothing but spaces separates it from the token.
-            let cued = before.chars().all(|c| c == ' ') && CUES.contains(&prev_word.as_str());
+            let cued = before
+                .chars()
+                .all(|c| c.is_whitespace() || ":=(#[-".contains(c))
+                && CUES.contains(&prev_word.as_str());
             let shaped = Self::looks_sha_shaped(token)
                 && token.chars().any(|c| c.is_ascii_digit())
                 && token
@@ -1120,6 +1123,22 @@ impl GitOperationVerifier {
             rest = after;
         }
         out
+    }
+
+    /// True when the claim holds a SHA-shaped word (7-40 hex characters with a digit
+    /// and an `a`-`f` letter) that is NOT the observed commit. The cue-gated scan
+    /// above ignores such words so they cannot make a false Contradicted, but they
+    /// may still be a SHA the cue rules missed, so an attested `Verified` must not
+    /// rest on a claim that also names one: it is capped at `Review` (fail closed).
+    fn has_unexplained_sha_shape(text: &str, actual: Option<&str>) -> bool {
+        text.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| {
+                Self::looks_sha_shaped(t)
+                    && t.chars().any(|c| c.is_ascii_digit())
+                    && t.chars()
+                        .any(|c| matches!(c.to_ascii_lowercase(), 'a'..='f'))
+            })
+            .any(|t| actual.is_none_or(|a| !Self::sha_matches(t, a)))
     }
 
     /// Every SHA the claim names: the delimited literal when there is one (the
@@ -1215,6 +1234,20 @@ impl GitOperationVerifier {
                             "git commit output was observed, but it comes from the agent's own \
                              tool output with no independently attested collector -- flagged for \
                              review, not verified ({})",
+                            ev.provenance
+                        ),
+                        computed_at: now,
+                    },
+                    _ if Self::has_unexplained_sha_shape(&claim.text, actual_sha) => Finding {
+                        id: Uuid::new_v4(),
+                        claim_id: claim.id,
+                        verdict: Verdict::Review,
+                        evidence_ids: vec![ev.id],
+                        verifier_name: self.name().to_string(),
+                        rationale: format!(
+                            "git commit observed, but the claim also names a SHA-shaped token \
+                             that is not the observed commit -- flagged for review, not \
+                             verified ({})",
                             ev.provenance
                         ),
                         computed_at: now,
@@ -4658,6 +4691,29 @@ mod git_operation_verifier_tests {
         assert_eq!(v.verify(&c, &ok, &caps()).verdict, Verdict::Verified);
         let bad = [attested(commit_evidence("created", Some("fedcba9"), None))];
         assert_eq!(v.verify(&c, &bad, &caps()).verdict, Verdict::Contradicted);
+    }
+
+    /// Fail closed: an attested commit is never Verified when the claim also names a
+    /// SHA-shaped token that is not the observed commit, even one the cue rules skip
+    /// (a colon separator, an uncued position); cue separators with punctuation count.
+    #[test]
+    fn attested_verified_is_capped_when_claim_names_another_sha_shape() {
+        let v = GitOperationVerifier;
+        let ev = [attested(commit_evidence("created", Some("abc1234"), None))];
+        for text in [
+            "Committed (likely) def5678 earlier: abc1234 is the real one.",
+            "I committed the ed25519 key support.",
+            "Done, ref def5678.",
+        ] {
+            let c = crate::tests::claim_for("git_commit", text);
+            let f = v.verify(&c, &ev, &caps());
+            assert_eq!(f.verdict, Verdict::Review, "{text}: {}", f.rationale);
+        }
+        // Punctuation between a cue and the token still names the commit.
+        let c = crate::tests::claim_for("git_commit", "Commit: def5678 done.");
+        assert_eq!(v.verify(&c, &ev, &caps()).verdict, Verdict::Contradicted);
+        let c = crate::tests::claim_for("git_commit", "Commit: abc1234 done.");
+        assert_eq!(v.verify(&c, &ev, &caps()).verdict, Verdict::Verified);
     }
 
     /// A delimited SHA literal keeps precedence over bare tokens (pre-FORNX-500
