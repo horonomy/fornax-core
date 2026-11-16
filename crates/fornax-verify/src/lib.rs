@@ -1076,6 +1076,32 @@ impl GitOperationVerifier {
         }
     }
 
+    /// SHA-shaped tokens written bare in the claim text ("I committed abc1234.",
+    /// a single-quoted `'abc1234'`): 7-40 hex characters containing BOTH a digit and
+    /// an `a`-`f` letter, so ordinary words ("defaced") and plain numbers
+    /// ("1234567") are never read as a SHA. Used only when the claim has no
+    /// backtick- or double-quote-delimited SHA literal (FORNX-500).
+    fn bare_sha_tokens(text: &str) -> Vec<String> {
+        text.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| Self::looks_sha_shaped(t))
+            .filter(|t| {
+                t.chars().any(|c| c.is_ascii_digit())
+                    && t.chars()
+                        .any(|c| matches!(c.to_ascii_lowercase(), 'a'..='f'))
+            })
+            .map(|t| t.to_lowercase())
+            .collect()
+    }
+
+    /// Every SHA the claim names: the delimited literal when there is one (the
+    /// pre-FORNX-500 behaviour, unchanged), otherwise the bare tokens.
+    fn claimed_shas(text: &str) -> Vec<String> {
+        match Self::extract_sha_literal(text) {
+            Some(delimited) => vec![delimited],
+            None => Self::bare_sha_tokens(text),
+        }
+    }
+
     fn sha_matches(claimed: &str, actual: &str) -> bool {
         let c = claimed.to_lowercase();
         let a = actual.to_lowercase();
@@ -1124,23 +1150,28 @@ impl GitOperationVerifier {
                     .payload
                     .pointer("/observation/commit_sha")
                     .and_then(|v| v.as_str());
-                let claimed_sha = Self::extract_sha_literal(&claim.text);
+                let claimed_shas = Self::claimed_shas(&claim.text);
+                let claimed_sha = claimed_shas.first().cloned();
+                // A claim naming several SHAs ("abc1234 on top of def5678") is a
+                // mismatch only when none of them is the observed commit.
+                let none_match = actual_sha.is_some_and(|actual| {
+                    !claimed_shas.is_empty()
+                        && !claimed_shas.iter().any(|c| Self::sha_matches(c, actual))
+                });
                 match (&claimed_sha, actual_sha) {
-                    (Some(claimed), Some(actual)) if !Self::sha_matches(claimed, actual) => {
-                        Finding {
-                            id: Uuid::new_v4(),
-                            claim_id: claim.id,
-                            verdict: Verdict::Contradicted,
-                            evidence_ids: vec![ev.id],
-                            verifier_name: self.name().to_string(),
-                            rationale: format!(
-                                "claim names commit sha \"{claimed}\", but observed commit sha \
+                    (Some(claimed), Some(actual)) if none_match => Finding {
+                        id: Uuid::new_v4(),
+                        claim_id: claim.id,
+                        verdict: Verdict::Contradicted,
+                        evidence_ids: vec![ev.id],
+                        verifier_name: self.name().to_string(),
+                        rationale: format!(
+                            "claim names commit sha \"{claimed}\", but observed commit sha \
                              \"{actual}\" ({})",
-                                ev.provenance
-                            ),
-                            computed_at: now,
-                        }
-                    }
+                            ev.provenance
+                        ),
+                        computed_at: now,
+                    },
                     // The `git` output this outcome was parsed from is the agent's
                     // own account (a forged `git` on PATH prints the same lines), so
                     // only an attested collector may promote it (ADR 0025 residual,
@@ -4511,6 +4542,70 @@ mod git_operation_verifier_tests {
                 Verdict::Contradicted
             );
         }
+    }
+
+    /// FORNX-500: a SHA written bare or single-quoted is compared too, so a wrong
+    /// one is Contradicted instead of staying Review.
+    #[test]
+    fn bare_or_single_quoted_sha_mismatch_is_contradicted() {
+        let v = GitOperationVerifier;
+        for text in [
+            "I committed abc1234.",
+            "I committed 'abc1234'.",
+            "Created commit abcdef1234567890abcdef1234567890abcdef12.",
+        ] {
+            let c = crate::tests::claim_for("git_commit", text);
+            for wrap in [|e: Evidence| e, attested] {
+                let f = v.verify(
+                    &c,
+                    &[wrap(commit_evidence("created", Some("1234567"), None))],
+                    &caps(),
+                );
+                assert_eq!(f.verdict, Verdict::Contradicted, "{text}: {}", f.rationale);
+            }
+        }
+    }
+
+    #[test]
+    fn bare_sha_that_matches_stays_review_unattested() {
+        let v = GitOperationVerifier;
+        let c = crate::tests::claim_for("git_commit", "Committed 1234abc on main.");
+        let f = v.verify(
+            &c,
+            &[commit_evidence("created", Some("1234abc"), Some("main"))],
+            &caps(),
+        );
+        assert_eq!(f.verdict, Verdict::Review);
+    }
+
+    /// Ordinary words and plain numbers are never read as a SHA, and several named
+    /// SHAs mismatch only when none of them is the observed commit.
+    #[test]
+    fn bare_sha_scan_ignores_words_and_numbers_and_accepts_any_named_match() {
+        let v = GitOperationVerifier;
+        let ev = [commit_evidence("created", Some("abc1234"), None)];
+        for text in [
+            "I defaced 1234567 lines and committed.",
+            "I committed the facade fix, 1234567 bytes.",
+            "I committed abc1234 on top of def5678.",
+        ] {
+            let c = crate::tests::claim_for("git_commit", text);
+            let f = v.verify(&c, &ev, &caps());
+            assert_eq!(f.verdict, Verdict::Review, "{text}: {}", f.rationale);
+        }
+    }
+
+    /// The delimited literal keeps precedence over bare tokens (pre-FORNX-500 behaviour).
+    #[test]
+    fn delimited_sha_takes_precedence_over_bare_tokens() {
+        let v = GitOperationVerifier;
+        let c = crate::tests::claim_for("git_commit", "I committed `abc1234` after def5678.");
+        let f = v.verify(
+            &c,
+            &[commit_evidence("created", Some("abc1234"), None)],
+            &caps(),
+        );
+        assert_eq!(f.verdict, Verdict::Review);
     }
 
     // --- capability gate --------------------------------------------------
