@@ -319,3 +319,33 @@ Change:
 Consequence: no shipped claim class can now reach `Verified` from agent-adjacent
 evidence. `Verified` for git, test and command claims depends on a future
 attested collector (FORNX-443).
+
+## Addendum (FORNX-501, 2026-11-17): the daemon's commit observation lands disabled
+
+This records mechanism that is present but **off**; it does not change what any
+shipped build can reach.
+
+What exists after this change:
+
+- `ProcessObservationDetail::CommitReachable { repo_root, commit_sha,
+  baseline_commit }`: the daemon's own in-process (`gix`, no subprocess)
+  observation that a commit is reachable from the current `HEAD` of an
+  operator-configured repository root and not reachable from the `HEAD` it
+  recorded when the session announced itself.
+- The reserved collector name `fornax_daemon_commit_collector_v1`. It is not in
+  `CollectorAuthority::known_sensors()`; `admission_decision` refuses it from the
+  ingest socket and from a privileged executor, and admits it only with
+  `DaemonAcquisition` origin. `strip_reserved_collector_rows` drops any
+  reserved-name row the daemon did not emit for the call in progress.
+- `fornax-vcs::{head_commit_exact, resolve_new_commit}` and
+  `fornax-acquire::attest_claimed_commit`, which produce that row, and an attested
+  arm in `GitOperationVerifier::verify_commit` that reads it first.
+
+What it does not do yet: the verifier's list of collectors it accepts for this
+observation (`SHIPPED_COMMIT_REACHABLE_ATTESTORS`) is empty and the daemon does
+not record baselines or emit rows, so in a shipped build every commit claim keeps
+the outcome ADR 0025 and the FORNX-497 addendum already give it. A tripwire test
+fails the moment that list gains a name. Turning it on (the daemon wiring and a
+non-empty list) reverses this ADR's "no shipped claim class can reach `Verified`"
+consequence for one claim class, so it needs the founder's decision on what
+`Verified` then means and its limits; it ships as a separate change.

@@ -7,6 +7,10 @@ Jira epic FORNX-20.
 
 ## [Unreleased]
 
+### Added
+
+- **Inert groundwork for a daemon-attested `git_commit` observation** (FORNX-501, PR1 of 2; no shipped behaviour changes). New `CommitReachable` observation shape, a reserved daemon collector name that the ingest socket and privileged executors cannot assert, in-process `fornax-vcs` commit resolution (`head_commit_exact`, `resolve_new_commit`), the `fornax-acquire` probe that produces the row, and an attested arm in the git verifier. The verifier's list of accepted collectors is empty and the daemon does not emit the row, so every commit claim keeps its current outcome; enabling it is a separate change that needs the founder's decision (ADR 0025 addendum).
+
 ### Fixed
 
 - **A wrong commit SHA written bare or single-quoted in a `git_commit` claim is now Contradicted** (FORNX-500, found by a separated-QA rehearsal). Previously only a backtick- or double-quote-delimited SHA was compared, so `I committed abc1234.` against an observed `1234567` stayed `Review`. A bare token counts as the commit's SHA only when it has 7-40 hex characters including both a digit and an a-f letter AND is single-quoted or directly follows a cue word (`commit`, `committed`, `sha`, `hash`, `created`, or `is`/`was`/`as` right after one of those, as in `commit hash is X`); hex-looking words (`ed25519`, UUID fragments, checksums, build ids), text inside double quotes, and any claim that also talks about other commits (revert, cherry-pick, parent, rebase, merge, `on top of`, `based on`) never produce a Contradicted and the claim stays `Review`. Fail closed: an attested `Verified` is capped to `Review` when the claim also contains any SHA-shaped word that is not the observed commit (this includes a delimited SHA next to another SHA-shaped word). With several cued tokens the claim is Contradicted only when none matches the observed commit. A delimited SHA keeps precedence. The change only adds Contradicted for an unattested wrong SHA; it never raises a verdict. Branch comparison is unchanged (a bare branch name is too ambiguous to extract).
