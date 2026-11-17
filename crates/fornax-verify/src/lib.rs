@@ -1081,23 +1081,33 @@ impl GitOperationVerifier {
     /// digit and an `a`-`f` letter (so "defaced" and "1234567" are never read as a
     /// SHA) that are either single-quoted (`'abc1234'`) or directly preceded by a
     /// commit cue word ("committed abc1234", "commit abc1234", "sha abc1234",
-    /// "hash abc1234", "committed as abc1234"). Any other hex-looking word ("the
-    /// ed25519 key", "on top of def5678", a UUID fragment or checksum) is not a
-    /// claim about this commit, so it is ignored and the claim stays `Review`.
+    /// "hash abc1234"). Any other hex-looking word ("the ed25519 key", "on top of
+    /// def5678", a UUID fragment, checksum or build id) is not a claim about this
+    /// commit, so it is ignored and the claim stays `Review`. Text inside double
+    /// quotes (a quoted commit message) is never scanned, and a claim that talks
+    /// about OTHER commits (revert, cherry-pick, parent, rebase, merge, "on top
+    /// of", "based on") yields no bare tokens at all: a SHA named in passing there
+    /// must not turn a truthful claim into `Contradicted`.
     fn bare_sha_tokens(text: &str) -> Vec<String> {
-        const CUES: [&str; 8] = [
-            "commit",
-            "committed",
-            "sha",
-            "hash",
-            "as",
-            "created",
-            "is",
-            "was",
+        const CUES: [&str; 5] = ["commit", "committed", "sha", "hash", "created"];
+        const OTHER_COMMIT_CONTEXT: [&str; 7] = [
+            "revert",
+            "cherry",
+            "parent",
+            "rebase",
+            "merge",
+            "on top of",
+            "based on",
         ];
+        let lower = text.to_lowercase();
+        if OTHER_COMMIT_CONTEXT.iter().any(|w| lower.contains(w)) {
+            return Vec::new();
+        }
         let is_word = |c: char| c.is_ascii_alphanumeric();
+        let mut in_double_quotes = false;
         let mut out = Vec::new();
         let mut prev_word = String::new();
+        let mut prev2_word = String::new();
         let mut rest = text;
         while let Some(start) = rest.find(is_word) {
             let before = &rest[..start];
@@ -1105,21 +1115,27 @@ impl GitOperationVerifier {
             let len = tail.find(|c: char| !is_word(c)).unwrap_or(tail.len());
             let token = &tail[..len];
             let after = &tail[len..];
+            if before.matches('"').count() % 2 == 1 {
+                in_double_quotes = !in_double_quotes;
+            }
             let single_quoted = before.ends_with('\'') && after.starts_with('\'');
             // A cue only counts when nothing but spaces separates it from the token.
             let cued = before
                 .chars()
                 .all(|c| c.is_whitespace() || ":=(#[-".contains(c))
-                && CUES.contains(&prev_word.as_str());
+                && (CUES.contains(&prev_word.as_str())
+                    // "commit hash is X", "committed as X": a copula counts only after a cue.
+                    || (["is", "was", "as"].contains(&prev_word.as_str())
+                        && CUES.contains(&prev2_word.as_str())));
             let shaped = Self::looks_sha_shaped(token)
                 && token.chars().any(|c| c.is_ascii_digit())
                 && token
                     .chars()
                     .any(|c| matches!(c.to_ascii_lowercase(), 'a'..='f'));
-            if shaped && (single_quoted || cued) {
+            if shaped && !in_double_quotes && (single_quoted || cued) {
                 out.push(token.to_lowercase());
             }
-            prev_word = token.to_lowercase();
+            prev2_word = std::mem::replace(&mut prev_word, token.to_lowercase());
             rest = after;
         }
         out
@@ -4657,11 +4673,43 @@ mod git_operation_verifier_tests {
             "Committed on top of def5678.",
             "I committed abc1234 on top of def5678.",
             "I reverted def5678 and committed.",
+            "I reverted commit def5678 and committed the fix.",
+            "Cherry-picked commit def5678, committed.",
+            "Committed on top of commit def5678.",
+            "Fixed what was def5678.",
+            "Committed the build; checksum is 3fa85f64a5.",
+            "Committed; build id was 5c1ea42.",
+            "committed and tagged as 1fade2b",
+            "I committed \"bump hash 1a2b3c4 in lockfile\".",
+            "I committed the \u{e9}change 3fa85f64 \u{1f680} done.",
         ] {
             let c = crate::tests::claim_for("git_commit", text);
             let f = v.verify(&c, &ev, &caps());
             assert_eq!(f.verdict, Verdict::Review, "{text}: {}", f.rationale);
         }
+    }
+
+    /// Case and prefix length do not matter: "COMMIT ABC1234" and a short or long
+    /// form of the observed SHA all count as naming it, so none is Contradicted.
+    #[test]
+    fn cued_bare_sha_matches_case_and_prefix_insensitively() {
+        let v = GitOperationVerifier;
+        let full = "abc1234def5678abc1234def5678abc1234def56";
+        let ev = [commit_evidence("created", Some(full), None)];
+        for text in [
+            "COMMIT ABC1234 done.",
+            "committed abc1234def5678abc1234def5678abc1234def56",
+        ] {
+            let c = crate::tests::claim_for("git_commit", text);
+            assert_eq!(
+                v.verify(&c, &ev, &caps()).verdict,
+                Verdict::Review,
+                "{text}"
+            );
+        }
+        let short = [commit_evidence("created", Some("abc1234"), None)];
+        let c = crate::tests::claim_for("git_commit", "committed abc1234def5678");
+        assert_eq!(v.verify(&c, &short, &caps()).verdict, Verdict::Review);
     }
 
     /// A cued token names the commit: any of several cued tokens may be the
