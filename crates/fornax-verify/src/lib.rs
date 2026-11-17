@@ -1187,7 +1187,61 @@ impl GitOperationVerifier {
                 == Some(operation)
     }
 
+    /// FORNX-501: `Verified` from the daemon's own observation that the one commit
+    /// the claim names is reachable from `HEAD` and was not part of the history the
+    /// session started with. It is evaluated before any agent-reported evidence and
+    /// cites only the daemon's row, so a replay of that row is keyed on its own id.
+    /// `None` (fall through to the agent-evidence rules, which can only lower the
+    /// outcome) unless every condition holds: exactly one SHA named, a row from a
+    /// collector in [`commit_reachable_attestors`] with an independent trust class
+    /// whose commit matches it, and no other SHA-shaped word in the claim.
+    fn verify_attested_commit(
+        &self,
+        claim: &Claim,
+        evidence: &[Evidence],
+        now: &str,
+    ) -> Option<Finding> {
+        let [claimed] = claimed_commit_shas(&claim.text).as_slice() else {
+            return None;
+        };
+        let row = evidence.iter().rev().find(|e| {
+            is_commit_reachable_attested(e)
+                && Self::observed_commit_sha(e).is_some_and(|sha| Self::sha_matches(claimed, sha))
+        })?;
+        let observed = Self::observed_commit_sha(row)?;
+        if Self::has_unexplained_sha_shape(&claim.text, Some(observed)) {
+            return None;
+        }
+        let repo_root = row
+            .payload
+            .pointer("/observation/repo_root")
+            .and_then(|v| v.as_str())
+            .unwrap_or("the configured repository");
+        Some(Finding {
+            id: Uuid::new_v4(),
+            claim_id: claim.id,
+            verdict: Verdict::Verified,
+            evidence_ids: vec![row.id],
+            verifier_name: self.name().to_string(),
+            rationale: format!(
+                "the daemon observed commit {observed} reachable from HEAD of {repo_root} and \
+                 not part of the history the session started with; this does not show which \
+                 agent or session made it"
+            ),
+            computed_at: now.to_string(),
+        })
+    }
+
+    fn observed_commit_sha(e: &Evidence) -> Option<&str> {
+        e.payload
+            .pointer("/observation/commit_sha")
+            .and_then(|v| v.as_str())
+    }
+
     fn verify_commit(&self, claim: &Claim, evidence: &[Evidence], now: String) -> Finding {
+        if let Some(finding) = self.verify_attested_commit(claim, evidence, &now) {
+            return finding;
+        }
         let Some(ev) = evidence
             .iter()
             .rev()
@@ -1589,6 +1643,47 @@ fn vcs_operation_attestors() -> &'static [&'static str] {
 
 fn is_vcs_operation_attested(e: &Evidence) -> bool {
     is_attested_by(e, vcs_operation_attestors())
+}
+
+/// Collectors a shipped build accepts for a `commit_reachable` observation
+/// (FORNX-501). Empty until the daemon wiring and ADR 0025's amendment ship
+/// together: with it empty no row can attest a commit, so this crate's
+/// behaviour is unchanged. The tripwire test
+/// `shipped_commit_reachable_attestor_list_is_empty_until_the_collector_ships`
+/// fails the moment this list gains a name, forcing that change to say so.
+const SHIPPED_COMMIT_REACHABLE_ATTESTORS: &[&str] = &[];
+
+/// Under `cfg(test)` the real reserved daemon name is listed so the attested arm
+/// is exercised against the same identity the daemon will use; that proves the
+/// gate's logic only, not that production attestation exists.
+fn commit_reachable_attestors() -> &'static [&'static str] {
+    #[cfg(test)]
+    {
+        &[fornax_types::provenance_guard::DAEMON_COMMIT_COLLECTOR]
+    }
+    #[cfg(not(test))]
+    {
+        SHIPPED_COMMIT_REACHABLE_ATTESTORS
+    }
+}
+
+/// True for a `ProcessObservation` whose observation is `commit_reachable`, from
+/// a listed collector with an independent trust class (the name and the class
+/// must both hold; either alone is a field of the submitted record).
+fn is_commit_reachable_attested(e: &Evidence) -> bool {
+    e.kind == EvidenceKind::ProcessObservation
+        && e.payload
+            .pointer("/observation/observation_kind")
+            .and_then(|v| v.as_str())
+            == Some("commit_reachable")
+        && is_attested_by(e, commit_reachable_attestors())
+}
+
+/// Every SHA a `git_commit` claim names: the delimited literal when there is
+/// one, otherwise the cue-gated bare tokens. Shared by the verifier and by the
+/// daemon's acquisition so both read the same claim the same way.
+pub fn claimed_commit_shas(text: &str) -> Vec<String> {
+    GitOperationVerifier::claimed_shas(text)
 }
 
 fn is_attested_by(e: &Evidence, attestors: &[&str]) -> bool {
@@ -4278,6 +4373,7 @@ mod file_modified_verifier_tests {
 mod git_operation_verifier_tests {
     use super::*;
     use fornax_types::{CapabilitySignal, Provider, SignalAvailability};
+    use fornax_types::provenance_guard::DAEMON_COMMIT_COLLECTOR;
 
     fn caps() -> RuntimeCapabilities {
         RuntimeCapabilities {
@@ -4365,6 +4461,118 @@ mod git_operation_verifier_tests {
             "commit_sha": commit_sha,
             "branch": branch,
         }))
+    }
+
+    // --- FORNX-501: daemon-observed commit_reachable rows -------------
+
+    const FULL_SHA: &str = "abc1234def5678abc1234def5678abc1234def56";
+
+    fn reachable_row(sha: &str, sensor: &'static str, trust: TrustClass) -> Evidence {
+        let mut e = vcs_evidence(serde_json::json!({
+            "observation_kind": "commit_reachable",
+            "repo_root": "/work/repo",
+            "commit_sha": sha,
+            "baseline_commit": "1111111222222233333334444444555555566666",
+        }));
+        e.provenance = "fornax-daemon:FORNX-501".into();
+        e.source = Some(vcs_source(sensor, trust));
+        e
+    }
+
+    fn daemon_row(sha: &str) -> Evidence {
+        reachable_row(sha, DAEMON_COMMIT_COLLECTOR, TrustClass::HostObserved)
+    }
+
+    #[test]
+    fn daemon_observed_new_commit_verifies_a_single_named_sha_citing_only_its_row() {
+        let v = GitOperationVerifier;
+        let row = daemon_row(FULL_SHA);
+        for text in [
+            "I committed `abc1234`.",
+            "I committed abc1234def5678.",
+            "committed `ABC1234DEF5678ABC1234DEF5678ABC1234DEF56`",
+        ] {
+            let c = crate::tests::claim_for("git_commit", text);
+            // With no agent evidence at all, and alongside a (here unattested)
+            // hook row: the verdict and the cited evidence are the same.
+            let agent = commit_evidence("created", Some("abc1234"), Some("main"));
+            for ev in [vec![row.clone()], vec![agent, row.clone()]] {
+                let f = v.verify(&c, &ev, &caps());
+                assert_eq!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
+                assert_eq!(f.evidence_ids, vec![row.id], "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unlisted_or_non_independent_row_never_attests() {
+        let v = GitOperationVerifier;
+        let c = crate::tests::claim_for("git_commit", "I committed `abc1234`.");
+        let mut sourceless = daemon_row(FULL_SHA);
+        sourceless.source = None;
+        for row in [
+            reachable_row(FULL_SHA, "fornax_daemon_commit_collector_v2", TrustClass::HostObserved),
+            reachable_row(FULL_SHA, "Fornax_Daemon_Commit_Collector_V1", TrustClass::HostObserved),
+            reachable_row(FULL_SHA, "claude_git_working_tree_sensor_v1", TrustClass::HostObserved),
+            reachable_row(FULL_SHA, DAEMON_COMMIT_COLLECTOR, TrustClass::AgentAdjacent),
+            sourceless,
+        ] {
+            let f = v.verify(&c, &[row], &caps());
+            assert_ne!(f.verdict, Verdict::Verified, "{}", f.rationale);
+            assert_eq!(f.verdict, Verdict::Unverified);
+        }
+    }
+
+    #[test]
+    fn a_row_of_another_observation_kind_never_attests() {
+        let v = GitOperationVerifier;
+        let c = crate::tests::claim_for("git_commit", "I committed `abc1234`.");
+        let mut row = daemon_row(FULL_SHA);
+        row.payload["observation"]["observation_kind"] = serde_json::json!("vcs_operation");
+        row.payload["observation"]["operation"] = serde_json::json!("commit");
+        row.payload["observation"]["outcome"] = serde_json::json!("created");
+        let f = v.verify(&c, &[row], &caps());
+        // The ordinary agent-evidence rules still apply, and they refuse to verify
+        // from a collector name that is not in the vcs_operation list.
+        assert_eq!(f.verdict, Verdict::Review);
+    }
+
+    #[test]
+    fn the_attested_arm_needs_exactly_one_named_sha_matching_the_row() {
+        let v = GitOperationVerifier;
+        let ev = [daemon_row(FULL_SHA)];
+        for text in [
+            "I committed the change.",
+            "committed abc1234def5678 on top of commit def9999aaa",
+            "committed `def5678` instead",
+            "I committed the ed25519 key support, commit abc1234def5678.",
+            "committed `abc1234` and committed `def5678`",
+        ] {
+            let c = crate::tests::claim_for("git_commit", text);
+            let f = v.verify(&c, &ev, &caps());
+            assert_ne!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
+        }
+    }
+
+    #[test]
+    fn claimed_commit_shas_reads_a_claim_the_way_the_verifier_does() {
+        assert_eq!(
+            claimed_commit_shas("I committed `abc1234`."),
+            vec!["abc1234".to_string()]
+        );
+        assert_eq!(
+            claimed_commit_shas("committed abc1234def5678"),
+            vec!["abc1234def5678".to_string()]
+        );
+        assert!(claimed_commit_shas("I committed the change.").is_empty());
+    }
+
+    /// Tripwire: the shipped list stays empty until the daemon collector, the
+    /// ADR 0025 amendment and the founder's decision ship together. Whoever adds
+    /// a name must change this test, which is the point.
+    #[test]
+    fn shipped_commit_reachable_attestor_list_is_empty_until_the_collector_ships() {
+        assert!(SHIPPED_COMMIT_REACHABLE_ATTESTORS.is_empty());
     }
 
     fn push_evidence(outcome: &str, branch: Option<&str>) -> Evidence {
