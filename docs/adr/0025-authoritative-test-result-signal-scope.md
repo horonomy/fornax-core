@@ -335,8 +335,10 @@ What exists after this change:
 - The reserved collector name `fornax_daemon_commit_collector_v1`. It is not in
   `CollectorAuthority::known_sensors()`; `admission_decision` refuses it from the
   ingest socket and from a privileged executor, and admits it only with
-  `DaemonAcquisition` origin. `strip_reserved_collector_rows` drops any
-  reserved-name row the daemon did not emit for the call in progress.
+  `DaemonAcquisition` origin. `strip_reserved_collector_rows` is the
+  helper that drops any reserved-name row the daemon did not emit for the call in
+  progress; it exists but is **not yet called** (PR1 wires nothing), and PR2 must
+  call it on the daemon read path with a regression test.
 - `fornax-vcs::{head_commit_exact, resolve_new_commit}` and
   `fornax-acquire::attest_claimed_commit`, which produce that row, and an attested
   arm in `GitOperationVerifier::verify_commit` that reads it first.
