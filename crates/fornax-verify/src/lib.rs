@@ -1076,6 +1076,24 @@ impl GitOperationVerifier {
         }
     }
 
+    /// Words that mean a SHA in the claim may name a commit other than the one
+    /// the claim is about (revert, cherry-pick, parent, rebase, merge, "on top of",
+    /// "based on"). Shared by the bare-token reader and the attested arm so a
+    /// delimited literal gets no more trust than a bare token does.
+    fn names_other_commit(text: &str) -> bool {
+        const OTHER_COMMIT_CONTEXT: [&str; 7] = [
+            "revert",
+            "cherry",
+            "parent",
+            "rebase",
+            "merge",
+            "on top of",
+            "based on",
+        ];
+        let lower = text.to_lowercase();
+        OTHER_COMMIT_CONTEXT.iter().any(|w| lower.contains(w))
+    }
+
     /// SHA-shaped tokens the claim presents AS the commit's SHA without a backtick
     /// or double-quote delimiter (FORNX-500): 7-40 hex characters containing BOTH a
     /// digit and an `a`-`f` letter (so "defaced" and "1234567" are never read as a
@@ -1090,17 +1108,7 @@ impl GitOperationVerifier {
     /// must not turn a truthful claim into `Contradicted`.
     fn bare_sha_tokens(text: &str) -> Vec<String> {
         const CUES: [&str; 5] = ["commit", "committed", "sha", "hash", "created"];
-        const OTHER_COMMIT_CONTEXT: [&str; 7] = [
-            "revert",
-            "cherry",
-            "parent",
-            "rebase",
-            "merge",
-            "on top of",
-            "based on",
-        ];
-        let lower = text.to_lowercase();
-        if OTHER_COMMIT_CONTEXT.iter().any(|w| lower.contains(w)) {
+        if Self::names_other_commit(text) {
             return Vec::new();
         }
         let is_word = |c: char| c.is_ascii_alphanumeric();
@@ -1201,6 +1209,9 @@ impl GitOperationVerifier {
         evidence: &[Evidence],
         now: &str,
     ) -> Option<Finding> {
+        if Self::names_other_commit(&claim.text) {
+            return None;
+        }
         let shas = claimed_commit_shas(&claim.text);
         let [claimed] = shas.as_slice() else {
             return None;
@@ -4560,6 +4571,11 @@ mod git_operation_verifier_tests {
             "committed `def5678` instead",
             "I committed the ed25519 key support, commit abc1234def5678.",
             "committed `abc1234` and committed `def5678`",
+            "I committed a revert of `abc1234`.",
+            "committed on top of `abc1234`",
+            "I cherry-picked `abc1234` and committed it",
+            "committed a merge of \"abc1234\"",
+            "committed a rebase onto `abc1234`",
         ] {
             let c = crate::tests::claim_for("git_commit", text);
             let f = v.verify(&c, &ev, &caps());
