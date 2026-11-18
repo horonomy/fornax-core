@@ -362,3 +362,19 @@ applied there and is unchanged. The cost is accepted on purpose: an ordinary
 word such as `defaced` or a bare 7+ digit number in an otherwise truthful claim
 yields `Review` instead of `Verified`. That fails closed (a false `Review`),
 never open (a false `Verified`).
+
+### PR2: the daemon wiring (still disabled; FORNX-501)
+
+The daemon now contains the whole mechanism, switched off by two independent conditions that must BOTH hold:
+
+1. At least one root under `[commit_attestation] roots = ["/path/to/repo"]` in `$FORNAX_HOME/config.toml`. Empty by default, separate from `[acquisition].allowed_roots`.
+2. A non-empty `SHIPPED_COMMIT_REACHABLE_ATTESTORS` in `fornax-verify`. It is empty; the only change that turns Verified on is naming `fornax_types::provenance_guard::DAEMON_COMMIT_COLLECTOR` there (the tripwire and the non-test integration test then must be changed on purpose, which is the founder decision D1).
+
+When active:
+- **Baseline.** At a session's first `Capabilities` announcement the daemon records `HEAD` of each root (`head_commit_exact`; first announcement wins, a later one never moves it). A root it cannot read exactly gets no baseline and is never attested for that session. No baseline means no attestation: the claim keeps its ordinary outcome, never `Verified`.
+- **Resolve.** At `run_verifiers_and_persist_findings` (the one choke point every live verdict uses) a `git_commit` claim naming exactly one SHA is resolved in-process against each root under the acquisition budget. A new, reachable commit yields one `commit_reachable` row, stamped `DaemonAcquisition`, under the reserved collector name. A timed-out or failed walk yields nothing.
+- **Once per commit.** The row is emitted once per `(session, full sha)`. A later claim about the same commit from a different turn re-reads that row and the consumption replay guard downgrades it to `Review`, so one observation cannot back two turns' claims. A repeat inside the same turn is allowed.
+- **Strip.** Before any verifier reads the admitted evidence, `strip_reserved_collector_rows` drops every reserved-name row whose id this process did not emit for the session. A row left by an earlier process, planted in the store, or arriving over the socket (already quarantined by `admission_decision`) never counts.
+- **Restart.** State is in memory: a restart forgets baselines and emitted rows, so an in-flight session simply stops being attestable (`Review`, never a wrong `Verified`). Do not restart the daemon mid-session when attestation is on.
+
+Scope and limits (what `Verified` would mean, were it enabled): the daemon saw one named commit, reachable from `HEAD` of a configured repository, and not in the history the session started with. It does not show which agent or session authored it (an agent can craft a reachable commit), nor that the content is correct, pushed or reviewed. Claims that name another commit (revert, cherry-pick, rebase, merge, "on top of", "based on") or more than one SHA are never attested. Only the verdict path strips reserved rows; the fusion/judge read paths are not attested sources. With several roots the first that resolves wins.

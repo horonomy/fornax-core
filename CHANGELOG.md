@@ -10,6 +10,7 @@ Jira epic FORNX-20.
 ### Added
 
 - **Inert groundwork for a daemon-attested `git_commit` observation** (FORNX-501, PR1 of 2; no shipped behaviour changes). New `CommitReachable` observation shape, a reserved daemon collector name that the ingest socket and privileged executors cannot assert, in-process `fornax-vcs` commit resolution (`head_commit_exact`, `resolve_new_commit`), the `fornax-acquire` probe that produces the row, and an attested arm in the git verifier. The verifier's list of accepted collectors is empty and the daemon does not emit the row, so every commit claim keeps its current outcome; enabling it is a separate change that needs the founder's decision (ADR 0025 addendum).
+- **Daemon wiring for the commit attestation, switched off** (FORNX-501, PR2 of 2; no shipped behaviour changes). Per-session baseline at the first `Capabilities`, in-process resolve at the verdict choke point, one reserved-collector row per (session, commit), stripping of reserved rows the process did not emit, and an injectable attestor list on the git verifier. Active only with a `[commit_attestation] roots` entry AND a non-empty attestor list; the list stays empty until the founder decides what `Verified` means here (ADR 0025 addendum).
 
 ### Fixed
 
