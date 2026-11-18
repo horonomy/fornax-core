@@ -401,8 +401,8 @@ pub fn resolve_new_commit(
         }
         id
     } else {
-        let prefix = gix::hash::Prefix::from_hex(&claimed)
-            .map_err(|e| VcsError::Status(e.to_string()))?;
+        let prefix =
+            gix::hash::Prefix::from_hex(&claimed).map_err(|e| VcsError::Status(e.to_string()))?;
         match repo
             .objects
             .lookup_prefix(prefix, None)
@@ -826,7 +826,7 @@ mod tests {
         let tree_id = repo.write_object(&tree).expect("write tree").detach();
         repo.commit(
             reference,
-            String::from_utf8_lossy(content).to_string(),
+            std::str::from_utf8(content).expect("utf8 message"),
             tree_id,
             parents,
         )
@@ -845,7 +845,10 @@ mod tests {
     fn head_commit_exact_is_none_only_for_an_unborn_head() {
         let dir = temp_dir();
         gix::init(&dir).expect("gix::init");
-        assert_eq!(head_commit_exact(&dir).expect("unborn is not an error"), None);
+        assert_eq!(
+            head_commit_exact(&dir).expect("unborn is not an error"),
+            None
+        );
         let repo = test_repo_with_identity(&dir);
         let c0 = commit_with_parents(&repo, "HEAD", b"c0", vec![]);
         assert_eq!(head_commit_exact(&dir).unwrap(), Some(c0.to_string()));
@@ -858,7 +861,10 @@ mod tests {
         let (_repo, c0) = repo_with_baseline(&dir);
         let sub = dir.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
-        assert!(head_commit_exact(&sub).is_err(), "a subdirectory is not a root");
+        assert!(
+            head_commit_exact(&sub).is_err(),
+            "a subdirectory is not a root"
+        );
         assert!(resolve_new_commit(&sub, &c0.to_string(), None).is_err());
         let plain = temp_dir();
         assert!(head_commit_exact(&plain).is_err());
@@ -873,10 +879,17 @@ mod tests {
         let c1 = commit_with_parents(&repo, "HEAD", b"c1", vec![c0]);
         let base = c0.to_string();
         let full = c1.to_string();
-        for claimed in [full[..7].to_string(), full[..12].to_string(), full.clone(), full.to_uppercase()] {
+        for claimed in [
+            full[..7].to_string(),
+            full[..12].to_string(),
+            full.clone(),
+            full.to_uppercase(),
+        ] {
             assert_eq!(
                 resolve_new_commit(&dir, &claimed, Some(&base)).unwrap(),
-                CommitResolution::NewSinceBaseline { full_sha: full.clone() },
+                CommitResolution::NewSinceBaseline {
+                    full_sha: full.clone()
+                },
                 "{claimed}"
             );
         }
@@ -911,7 +924,9 @@ mod tests {
         let (_repo, c0) = repo_with_baseline(&dir);
         assert_eq!(
             resolve_new_commit(&dir, &c0.to_string()[..8], None).unwrap(),
-            CommitResolution::NewSinceBaseline { full_sha: c0.to_string() }
+            CommitResolution::NewSinceBaseline {
+                full_sha: c0.to_string()
+            }
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -939,7 +954,11 @@ mod tests {
             resolve_new_commit(&dir, "deadbee", Some(&base)).unwrap(),
             CommitResolution::NotFound
         );
-        let blob = repo.write_blob(b"just a blob").unwrap().detach().to_string();
+        let blob = repo
+            .write_blob(b"just a blob")
+            .unwrap()
+            .detach()
+            .to_string();
         assert_eq!(
             resolve_new_commit(&dir, &blob, Some(&base)).unwrap(),
             CommitResolution::NotACommit

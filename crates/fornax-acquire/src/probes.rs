@@ -395,7 +395,11 @@ mod tests {
         (repo, c0)
     }
 
-    fn commit(repo: &gix::Repository, content: &[u8], parents: Vec<gix::ObjectId>) -> gix::ObjectId {
+    fn commit(
+        repo: &gix::Repository,
+        content: &[u8],
+        parents: Vec<gix::ObjectId>,
+    ) -> gix::ObjectId {
         let blob = repo.write_blob(content).unwrap().detach();
         let tree = gix::objs::Tree {
             entries: vec![gix::objs::tree::Entry {
@@ -407,7 +411,7 @@ mod tests {
         let tree_id = repo.write_object(&tree).unwrap().detach();
         repo.commit(
             "HEAD",
-            String::from_utf8_lossy(content).to_string(),
+            std::str::from_utf8(content).expect("utf8 message"),
             tree_id,
             parents,
         )
@@ -441,7 +445,10 @@ mod tests {
         };
         let src = ev.source.as_ref().expect("source");
         assert_eq!(src.sensor_name, DAEMON_COMMIT_COLLECTOR);
-        assert_eq!(src.trust_class, fornax_types::sensor::TrustClass::HostObserved);
+        assert_eq!(
+            src.trust_class,
+            fornax_types::sensor::TrustClass::HostObserved
+        );
         assert_eq!(ev.session_id, "s1");
         assert_eq!(ev.source_event_id, anchor);
         let payload: ProcessObservationPayload = serde_json::from_value(ev.payload).unwrap();
@@ -469,11 +476,17 @@ mod tests {
         let t = "2026-01-01T00:00:00Z";
         for old in [&c0.to_string()[..7], &c1.to_string()[..7], "deadbee"] {
             let o = attest_claimed_commit(&dir, old, Some(&base), "s1", Uuid::new_v4(), t);
-            assert!(matches!(o, AcquisitionOutcome::Unavailable { .. }), "{old}: {o:?}");
+            assert!(
+                matches!(o, AcquisitionOutcome::Unavailable { .. }),
+                "{old}: {o:?}"
+            );
         }
         for bad in ["", "main", "abc12", "zzzzzzz"] {
             let o = attest_claimed_commit(&dir, bad, Some(&base), "s1", Uuid::new_v4(), t);
-            assert!(matches!(o, AcquisitionOutcome::Failed { .. }), "{bad}: {o:?}");
+            assert!(
+                matches!(o, AcquisitionOutcome::Failed { .. }),
+                "{bad}: {o:?}"
+            );
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -488,8 +501,18 @@ mod tests {
         let t = "2026-01-01T00:00:00Z";
         let claimed = c1.to_string()[..7].to_string();
         for root in [sub.clone(), dir.join("does-not-exist")] {
-            let o = attest_claimed_commit(&root, &claimed, Some(&c0.to_string()), "s1", Uuid::new_v4(), t);
-            assert!(!matches!(o, AcquisitionOutcome::Acquired(_)), "{root:?}: {o:?}");
+            let o = attest_claimed_commit(
+                &root,
+                &claimed,
+                Some(&c0.to_string()),
+                "s1",
+                Uuid::new_v4(),
+                t,
+            );
+            assert!(
+                !matches!(o, AcquisitionOutcome::Acquired(_)),
+                "{root:?}: {o:?}"
+            );
         }
         std::fs::remove_dir_all(&dir).ok();
     }

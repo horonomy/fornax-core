@@ -1761,7 +1761,10 @@ mod tests {
         );
         for origin in [EvidenceOrigin::PrivilegedExecutor, EvidenceOrigin::Unknown] {
             let v = admission_decision(&ev, origin, &authority, owner);
-            assert!(matches!(v, AdmissionVerdict::Quarantined { .. }), "{origin:?}");
+            assert!(
+                matches!(v, AdmissionVerdict::Quarantined { .. }),
+                "{origin:?}"
+            );
         }
     }
 
@@ -1783,7 +1786,11 @@ mod tests {
 
     #[test]
     fn strip_reserved_rows_keeps_only_rows_the_daemon_just_emitted() {
-        let ordinary = evidence_with("s1", "claude_bash_exit_code_sensor_v1", TrustClass::AgentAdjacent);
+        let ordinary = evidence_with(
+            "s1",
+            "claude_bash_exit_code_sensor_v1",
+            TrustClass::AgentAdjacent,
+        );
         let mut unsourced = evidence_with("s1", "x", TrustClass::AgentAdjacent);
         unsourced.source = None;
         let forged = evidence_with("s1", DAEMON_COMMIT_COLLECTOR, TrustClass::HostObserved);
@@ -1791,7 +1798,12 @@ mod tests {
         let allowed: HashSet<Uuid> = [emitted.id].into_iter().collect();
 
         let kept = strip_reserved_collector_rows(
-            vec![ordinary.clone(), unsourced.clone(), forged.clone(), emitted.clone()],
+            vec![
+                ordinary.clone(),
+                unsourced.clone(),
+                forged.clone(),
+                emitted.clone(),
+            ],
             &allowed,
         );
         let ids: Vec<Uuid> = kept.iter().map(|e| e.id).collect();

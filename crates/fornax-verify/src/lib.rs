@@ -1201,7 +1201,8 @@ impl GitOperationVerifier {
         evidence: &[Evidence],
         now: &str,
     ) -> Option<Finding> {
-        let [claimed] = claimed_commit_shas(&claim.text).as_slice() else {
+        let shas = claimed_commit_shas(&claim.text);
+        let [claimed] = shas.as_slice() else {
             return None;
         };
         let row = evidence.iter().rev().find(|e| {
@@ -4372,8 +4373,8 @@ mod file_modified_verifier_tests {
 #[cfg(test)]
 mod git_operation_verifier_tests {
     use super::*;
-    use fornax_types::{CapabilitySignal, Provider, SignalAvailability};
     use fornax_types::provenance_guard::DAEMON_COMMIT_COLLECTOR;
+    use fornax_types::{CapabilitySignal, Provider, SignalAvailability};
 
     fn caps() -> RuntimeCapabilities {
         RuntimeCapabilities {
@@ -4511,9 +4512,21 @@ mod git_operation_verifier_tests {
         let mut sourceless = daemon_row(FULL_SHA);
         sourceless.source = None;
         for row in [
-            reachable_row(FULL_SHA, "fornax_daemon_commit_collector_v2", TrustClass::HostObserved),
-            reachable_row(FULL_SHA, "Fornax_Daemon_Commit_Collector_V1", TrustClass::HostObserved),
-            reachable_row(FULL_SHA, "claude_git_working_tree_sensor_v1", TrustClass::HostObserved),
+            reachable_row(
+                FULL_SHA,
+                "fornax_daemon_commit_collector_v2",
+                TrustClass::HostObserved,
+            ),
+            reachable_row(
+                FULL_SHA,
+                "Fornax_Daemon_Commit_Collector_V1",
+                TrustClass::HostObserved,
+            ),
+            reachable_row(
+                FULL_SHA,
+                "claude_git_working_tree_sensor_v1",
+                TrustClass::HostObserved,
+            ),
             reachable_row(FULL_SHA, DAEMON_COMMIT_COLLECTOR, TrustClass::AgentAdjacent),
             sourceless,
         ] {
