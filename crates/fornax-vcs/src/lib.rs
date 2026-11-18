@@ -388,7 +388,8 @@ pub fn resolve_new_commit(
     let claimed = claimed.to_ascii_lowercase();
     if !(7..=40).contains(&claimed.len()) || !claimed.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(VcsError::Status(format!(
-            "'{claimed}' is not a 7-40 character hex prefix"
+            "claimed commit is not a 7-40 character hex prefix ({} characters)",
+            claimed.chars().count()
         )));
     }
     let repo = open_exact(root)?;
@@ -413,10 +414,11 @@ pub fn resolve_new_commit(
             Some(Ok(id)) => id,
         }
     };
-    let object = repo
-        .find_object(id)
+    // Header only: a prefix naming a huge blob is not read into memory.
+    let header = repo
+        .find_header(id)
         .map_err(|e| VcsError::Status(e.to_string()))?;
-    if object.kind != gix::object::Kind::Commit {
+    if header.kind() != gix::object::Kind::Commit {
         return Ok(CommitResolution::NotACommit);
     }
 

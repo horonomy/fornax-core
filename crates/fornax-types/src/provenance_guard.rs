@@ -388,12 +388,11 @@ pub fn admission_decision(
                      own say-so"
                 .to_string(),
         },
-        EvidenceOrigin::DaemonAcquisition | EvidenceOrigin::PrivilegedExecutor
-            if origin != EvidenceOrigin::DaemonAcquisition
-                && evidence
-                    .source
-                    .as_ref()
-                    .is_some_and(|s| is_reserved_collector_name(&s.sensor_name)) =>
+        EvidenceOrigin::PrivilegedExecutor
+            if evidence
+                .source
+                .as_ref()
+                .is_some_and(|s| is_reserved_collector_name(&s.sensor_name)) =>
         {
             AdmissionVerdict::Quarantined {
                 reason: format!(
