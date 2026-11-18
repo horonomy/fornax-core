@@ -346,6 +346,9 @@ mod tests {
             ),
             sensor_disable: std::sync::Arc::new(fornax_types::SensorDisableConfig::empty()),
             acquisition_roots: std::sync::Arc::new(fornax_acquire::AcquisitionRoots::default()),
+            commit_attestation: std::sync::Arc::new(
+                crate::commit_attestation::CommitAttestation::disabled(),
+            ),
         };
 
         let config = SweepConfig {

@@ -1173,6 +1173,7 @@ mod tests {
             )),
             sensor_disable: Arc::new(fornax_types::SensorDisableConfig::empty()),
             acquisition_roots: Arc::new(fornax_acquire::AcquisitionRoots::default()),
+            commit_attestation: Arc::new(crate::commit_attestation::CommitAttestation::disabled()),
         };
         TestFixture { state, dir }
     }
