@@ -1119,6 +1119,9 @@ async fn handle_message(
         }
         IngestMessage::Event(mut ev) => {
             *session_hint = Some(ev.session_id.clone());
+            if ev.kind == fornax_types::EventKind::SessionEnd {
+                state.commit_attestation.end_session(&ev.session_id);
+            }
             // Privacy boundary (FORNX-33): redact recognizable secrets from
             // raw tool output before it is ever persisted. Applied once,
             // here, not re-derived by every downstream reader.
@@ -1949,10 +1952,7 @@ async fn run_verifiers_and_persist_findings(
     // the store, is dropped here, before any verifier sees it.
     let admitted_evidence = fornax_types::provenance_guard::strip_reserved_collector_rows(
         admitted_read.admitted,
-        &state
-            .commit_attestation
-            .emitted_ids(&claim.session_id)
-            .await,
+        &state.commit_attestation.emitted_ids(&claim.session_id),
     );
 
     let verifiers: Vec<Box<dyn Verifier + Send + Sync>> = vec![

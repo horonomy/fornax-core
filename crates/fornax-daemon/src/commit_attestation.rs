@@ -11,8 +11,8 @@
 //! Off unless BOTH hold: at least one root is configured under
 //! `[commit_attestation] roots` in `$FORNAX_HOME/config.toml` (empty by
 //! default), and the attestor list is non-empty. With either missing every
-//! method here is a no-op, so a build that ships the wiring but not the list
-//! behaves exactly as before.
+//! method here returns before touching any lock, thread or repository, so a
+//! build that ships the wiring but not the list behaves exactly as before.
 //!
 //! State is in memory by design, so a restart can only lose attestations:
 //! - `baselines`: per session and root, `HEAD` when the session's first
@@ -24,31 +24,153 @@
 //!   downgrades it. `emitted` is also the allow-list the read path uses to
 //!   strip reserved-name rows, so a row from an earlier process or one
 //!   planted in the store is never trusted.
+//!
+//! Bounds (a client chooses its session ids, so none of this may grow or spin
+//! without limit): both maps are capped with oldest-first eviction, and an
+//! evicted session simply has no baseline or no allow-listed row, which is
+//! the fail-closed outcome; baseline creation is rate-limited; repository
+//! reads run on at most [`MAX_CONCURRENT_PROBES`] blocking threads, a permit
+//! being held until the thread really finishes (a read that outlives its
+//! budget is abandoned by the caller but still counted); and at most one
+//! baseline read or attestation runs per session at a time.
+//!
+//! Locking: one `std::sync::Mutex` held only for short, synchronous map
+//! operations, never across an `.await` or a repository read.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use fornax_acquire::{AcquisitionBudget, AcquisitionOutcome};
 use fornax_types::{Claim, Evidence};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-/// `[commit_attestation]` table of `$FORNAX_HOME/config.toml`.
+/// `$FORNAX_HOME/config.toml`.
 const CONFIG_FILE: &str = "config.toml";
+
+/// Sessions whose baseline is remembered; the oldest is evicted past this.
+const MAX_BASELINE_SESSIONS: usize = 512;
+/// Emitted rows remembered (the strip allow-list); the oldest is evicted past this.
+const MAX_EMITTED_ROWS: usize = 4096;
+/// New baselines allowed per [`BASELINE_WINDOW`].
+const MAX_BASELINES_PER_WINDOW: usize = 30;
+const BASELINE_WINDOW: Duration = Duration::from_secs(60);
+/// Blocking repository reads in flight at once, across all sessions.
+const MAX_CONCURRENT_PROBES: usize = 4;
+
+/// What one claim attestation asks of the repository.
+pub(crate) struct AttestRequest {
+    pub(crate) root: PathBuf,
+    pub(crate) claimed_prefix: String,
+    pub(crate) baseline: Option<String>,
+    pub(crate) session_id: String,
+    pub(crate) source_event_id: Uuid,
+    pub(crate) observed_at: String,
+}
+
+type AttestProbe = Arc<dyn Fn(AttestRequest) -> AcquisitionOutcome + Send + Sync>;
+type HeadProbe = Arc<dyn Fn(&Path) -> Result<Option<String>, String> + Send + Sync>;
+
+/// The two repository reads, replaceable in tests.
+#[derive(Clone)]
+struct Probes {
+    attest: AttestProbe,
+    head: HeadProbe,
+}
+
+impl Probes {
+    fn real() -> Self {
+        Self {
+            attest: Arc::new(|r: AttestRequest| {
+                fornax_acquire::probes::attest_claimed_commit(
+                    &r.root,
+                    &r.claimed_prefix,
+                    r.baseline.as_deref(),
+                    &r.session_id,
+                    r.source_event_id,
+                    &r.observed_at,
+                )
+            }),
+            head: Arc::new(|root: &Path| {
+                fornax_vcs::head_commit_exact(root).map_err(|e| e.to_string())
+            }),
+        }
+    }
+}
+
+struct Limits {
+    max_sessions: usize,
+    max_emitted: usize,
+    max_baselines_per_window: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_sessions: MAX_BASELINE_SESSIONS,
+            max_emitted: MAX_EMITTED_ROWS,
+            max_baselines_per_window: MAX_BASELINES_PER_WINDOW,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Inner {
-    /// session id to `(root, HEAD at the first announcement)`; `None` is a
-    /// repository with no commits yet (every later commit is new).
-    baselines: HashMap<String, Vec<(PathBuf, Option<String>)>>,
-    /// `(session id, full sha)` to the emitted row's id.
-    emitted: HashMap<(String, String), Uuid>,
+    /// Monotonic stamp for oldest-first eviction.
+    clock: u64,
+    /// session id to `(stamp, [(root, HEAD at the first announcement)])`; a
+    /// `None` head is a repository with no commits yet (every later commit is new).
+    baselines: HashMap<String, (u64, Vec<(PathBuf, Option<String>)>)>,
+    /// `(session id, full sha)` to `(stamp, emitted row id)`.
+    emitted: HashMap<(String, String), (u64, Uuid)>,
+    /// Sessions with a baseline read in flight / an attestation in flight.
+    baselining: HashSet<String>,
+    attesting: HashSet<String>,
+    /// When recent baselines were started, for the rate limit.
+    recent_baselines: VecDeque<Instant>,
+}
+
+impl Inner {
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
 }
 
 pub(crate) struct CommitAttestation {
     roots: Vec<PathBuf>,
     attestors: &'static [&'static str],
     budget: AcquisitionBudget,
-    inner: tokio::sync::Mutex<Inner>,
+    probes: Probes,
+    limits: Limits,
+    permits: Arc<Semaphore>,
+    inner: Mutex<Inner>,
+}
+
+/// Removes a session's single-flight marker however the guarded section ends.
+struct Flight<'a> {
+    inner: &'a Mutex<Inner>,
+    session: String,
+    baseline: bool,
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        let mut inner = lock(self.inner);
+        if self.baseline {
+            inner.baselining.remove(&self.session);
+        } else {
+            inner.attesting.remove(&self.session);
+        }
+    }
+}
+
+fn lock(m: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
+    // Nothing panics while holding it, but a poisoned map must not take the
+    // verdict path down: the data is still a valid (if possibly stale) map.
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl CommitAttestation {
@@ -62,13 +184,28 @@ impl CommitAttestation {
             roots,
             attestors,
             budget: AcquisitionBudget::default(),
-            inner: tokio::sync::Mutex::new(Inner::default()),
+            probes: Probes::real(),
+            limits: Limits::default(),
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),
+            inner: Mutex::new(Inner::default()),
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn with_budget(mut self, budget: AcquisitionBudget) -> Self {
+    fn with_budget(mut self, budget: AcquisitionBudget) -> Self {
         self.budget = budget;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_probes(mut self, probes: Probes) -> Self {
+        self.probes = probes;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -95,45 +232,122 @@ impl CommitAttestation {
         !self.roots.is_empty() && !self.attestors.is_empty()
     }
 
+    /// Run one blocking repository read on a counted thread, waiting at most the
+    /// budget. The permit travels into the thread and is released only when the
+    /// read really ends, so abandoned reads still bound concurrency. `None` when
+    /// no permit is free, on timeout, or if the thread failed.
+    async fn bounded<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
+        let task = tokio::task::spawn_blocking(move || {
+            let out = work();
+            drop(permit);
+            out
+        });
+        match tokio::time::timeout(self.budget.max_latency, task).await {
+            Ok(Ok(out)) => Some(out),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "commit attestation repository task failed");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("commit attestation repository read exceeded its budget");
+                None
+            }
+        }
+    }
+
     /// Record `HEAD` of every configured root as this session's baseline, once.
     /// A root that cannot be read exactly (not a plain checkout, unreadable
-    /// `HEAD`) gets no baseline and is never attested for this session.
+    /// `HEAD`, over budget) gets no baseline and is never attested for this
+    /// session. Rate-limited and single-flight per session.
     pub(crate) async fn record_baseline(&self, session_id: &str) {
         if !self.is_active() {
             return;
         }
-        let mut inner = self.inner.lock().await;
-        if inner.baselines.contains_key(session_id) {
-            return;
+        {
+            let mut inner = lock(&self.inner);
+            if inner.baselines.contains_key(session_id) || inner.baselining.contains(session_id) {
+                return;
+            }
+            let now = Instant::now();
+            while inner
+                .recent_baselines
+                .front()
+                .is_some_and(|t| now.duration_since(*t) > BASELINE_WINDOW)
+            {
+                inner.recent_baselines.pop_front();
+            }
+            if inner.recent_baselines.len() >= self.limits.max_baselines_per_window {
+                tracing::warn!(
+                    "commit baseline rate limit reached; this session is not attestable"
+                );
+                return;
+            }
+            inner.recent_baselines.push_back(now);
+            inner.baselining.insert(session_id.to_string());
         }
+        let _flight = Flight {
+            inner: &self.inner,
+            session: session_id.to_string(),
+            baseline: true,
+        };
         let mut recorded = Vec::new();
         for root in &self.roots {
+            let head = Arc::clone(&self.probes.head);
             let probe_root = root.clone();
-            match tokio::task::spawn_blocking(move || fornax_vcs::head_commit_exact(&probe_root))
-                .await
-            {
-                Ok(Ok(head)) => recorded.push((root.clone(), head)),
-                Ok(Err(e)) => tracing::warn!(
+            match self.bounded(move || head(&probe_root)).await {
+                Some(Ok(head)) => recorded.push((root.clone(), head)),
+                Some(Err(e)) => tracing::warn!(
                     root = %root.display(),
                     error = %e,
                     "no commit baseline recorded for this root; its commits will not be attested"
                 ),
-                Err(e) => tracing::warn!(error = %e, "baseline read task failed"),
+                None => {}
             }
         }
-        inner.baselines.insert(session_id.to_string(), recorded);
+        let mut inner = lock(&self.inner);
+        let stamp = inner.tick();
+        // First writer wins even if two reads somehow raced.
+        inner
+            .baselines
+            .entry(session_id.to_string())
+            .or_insert((stamp, recorded));
+        while inner.baselines.len() > self.limits.max_sessions {
+            let oldest = inner
+                .baselines
+                .iter()
+                .min_by_key(|(_, (stamp, _))| *stamp)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => inner.baselines.remove(&k),
+                None => break,
+            };
+        }
+    }
+
+    /// The session ended: no further attestation for it. Emitted rows stay
+    /// allow-listed (bounded by the cap) so a re-verification still reads them.
+    pub(crate) fn end_session(&self, session_id: &str) {
+        if !self.is_active() {
+            return;
+        }
+        lock(&self.inner).baselines.remove(session_id);
     }
 
     /// Ids of the reserved-collector rows this process emitted for `session_id`:
-    /// the only ones the verdict path may keep.
-    pub(crate) async fn emitted_ids(&self, session_id: &str) -> HashSet<Uuid> {
-        self.inner
-            .lock()
-            .await
+    /// the only ones the verdict path may keep. Lock-free when inactive.
+    pub(crate) fn emitted_ids(&self, session_id: &str) -> HashSet<Uuid> {
+        if !self.is_active() {
+            return HashSet::new();
+        }
+        lock(&self.inner)
             .emitted
             .iter()
             .filter(|((s, _), _)| s == session_id)
-            .map(|(_, id)| *id)
+            .map(|(_, (_, id))| *id)
             .collect()
     }
 
@@ -141,7 +355,8 @@ impl CommitAttestation {
     /// since the session's baseline, return the daemon's row for it (not yet
     /// persisted). `None` when inactive, when no single commit is named, when no
     /// baseline exists, when the commit was already attested (the existing row
-    /// is re-read, so the replay guard keys on it), or when nothing resolves.
+    /// is re-read, so the replay guard keys on it), when another attestation for
+    /// this session is still running, or when nothing resolves.
     pub(crate) async fn attest(&self, claim: &Claim) -> Option<Evidence> {
         if !self.is_active() || claim.subject != "git_commit" {
             return None;
@@ -151,57 +366,69 @@ impl CommitAttestation {
             return None;
         };
         let claimed = claimed.to_ascii_lowercase();
-        let mut inner = self.inner.lock().await;
-        let baselines = inner.baselines.get(&claim.session_id)?.clone();
-        if inner
-            .emitted
-            .keys()
-            .any(|(s, sha)| s == &claim.session_id && sha.starts_with(&claimed))
-        {
-            return None;
-        }
+        let baselines = {
+            let mut inner = lock(&self.inner);
+            let baselines = inner.baselines.get(&claim.session_id)?.1.clone();
+            if inner
+                .emitted
+                .keys()
+                .any(|(s, sha)| s == &claim.session_id && sha.starts_with(&claimed))
+                || inner.attesting.contains(&claim.session_id)
+            {
+                return None;
+            }
+            inner.attesting.insert(claim.session_id.clone());
+            baselines
+        };
+        let _flight = Flight {
+            inner: &self.inner,
+            session: claim.session_id.clone(),
+            baseline: false,
+        };
         for (root, baseline) in baselines {
-            let outcome = {
-                let budget = self.budget;
-                let (claimed, session, observed_at) = (
-                    claimed.clone(),
-                    claim.session_id.clone(),
-                    chrono::Utc::now().to_rfc3339(),
-                );
-                let anchor = claim.source_event_id;
-                tokio::task::spawn_blocking(move || {
-                    fornax_acquire::probes::attest_claimed_commit_within(
-                        budget,
-                        root,
-                        claimed,
-                        baseline,
-                        session,
-                        anchor,
-                        observed_at,
-                    )
-                })
-                .await
+            let probe = Arc::clone(&self.probes.attest);
+            let request = AttestRequest {
+                root,
+                claimed_prefix: claimed.clone(),
+                baseline,
+                session_id: claim.session_id.clone(),
+                source_event_id: claim.source_event_id,
+                observed_at: chrono::Utc::now().to_rfc3339(),
             };
-            match outcome {
-                Ok(AcquisitionOutcome::Acquired(row)) => {
+            match self.bounded(move || probe(request)).await {
+                Some(AcquisitionOutcome::Acquired(row)) => {
                     let sha = row
                         .payload
                         .pointer("/observation/commit_sha")
                         .and_then(|v| v.as_str())
                         .map(str::to_string)?;
-                    inner
+                    let mut inner = lock(&self.inner);
+                    let stamp = inner.tick();
+                    if inner
                         .emitted
-                        .insert((claim.session_id.clone(), sha), row.id);
+                        .insert((claim.session_id.clone(), sha), (stamp, row.id))
+                        .is_some()
+                    {
+                        // An earlier row for this commit exists; keep one.
+                        return None;
+                    }
+                    while inner.emitted.len() > self.limits.max_emitted {
+                        let oldest = inner
+                            .emitted
+                            .iter()
+                            .min_by_key(|(_, (stamp, _))| *stamp)
+                            .map(|(k, _)| k.clone());
+                        match oldest {
+                            Some(k) => inner.emitted.remove(&k),
+                            None => break,
+                        };
+                    }
                     return Some(*row);
                 }
-                Ok(AcquisitionOutcome::TimedOut { reason, .. }) => {
-                    tracing::warn!(%reason, "commit attestation timed out; claim is not attested")
-                }
-                Ok(AcquisitionOutcome::Failed { reason }) => {
+                Some(AcquisitionOutcome::Failed { reason }) => {
                     tracing::warn!(%reason, "commit attestation failed; claim is not attested")
                 }
-                Ok(_) => {}
-                Err(e) => tracing::warn!(error = %e, "commit attestation task failed"),
+                Some(_) | None => {}
             }
         }
         None
@@ -244,8 +471,6 @@ mod tests {
         SignalClass,
     };
     use std::sync::Arc;
-    use std::time::Duration;
-
     const ON: &[&str] = &[DAEMON_COMMIT_COLLECTOR];
 
     // ---- real repositories through gix (no git subprocess in this crate) ----
@@ -463,14 +688,30 @@ mod tests {
         )
         .unwrap();
 
-        for (what, claimed) in [
-            ("baseline commit", sha7(c0)),
-            ("older than the session", sha7(before)),
-            ("side branch, not HEAD history", sha7(side)),
-            ("unknown", "deadbee".to_string()),
-            ("blob", sha7(blob)),
-            ("ambiguous prefix", sha7(new)),
+        use fornax_vcs::CommitResolution as R;
+        let base = before.to_string();
+        for (what, claimed, why) in [
+            ("older than the session", sha7(c0), R::NotNewSinceBaseline),
+            (
+                "the baseline commit itself",
+                sha7(before),
+                R::NotNewSinceBaseline,
+            ),
+            (
+                "side branch, not HEAD history",
+                sha7(side),
+                R::NotNewSinceBaseline,
+            ),
+            ("unknown", "deadbee".to_string(), R::NotFound),
+            ("blob", sha7(blob), R::NotACommit),
+            ("ambiguous prefix", sha7(new), R::Ambiguous),
         ] {
+            // The reason is the intended one, not an accident of the fixture.
+            assert_eq!(
+                fornax_vcs::resolve_new_commit(&dir, &claimed, Some(&base)).unwrap(),
+                why,
+                "{what}"
+            );
             let (verdict, _) = say(&state, "s1", &format!("I committed `{claimed}`.")).await;
             assert_ne!(verdict, "verified", "{what}");
         }
@@ -592,7 +833,7 @@ mod tests {
             let (verdict, _) = say(&state, "s1", &text).await;
             assert_ne!(verdict, "verified");
             assert!(reserved_rows(&state, "s1").await.is_empty());
-            assert!(state.commit_attestation.emitted_ids("s1").await.is_empty());
+            assert!(state.commit_attestation.emitted_ids("s1").is_empty());
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -613,21 +854,245 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    // ---- bounds, single flight, deterministic timeouts ----
+
+    fn bare_claim(session: &str, text: &str) -> Claim {
+        Claim {
+            id: Uuid::new_v4(),
+            session_id: session.into(),
+            source_event_id: Uuid::new_v4(),
+            text: text.into(),
+            subject: "git_commit".into(),
+            claimed_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    fn fake_head() -> HeadProbe {
+        Arc::new(|_| Ok(Some("1".repeat(40))))
+    }
+
+    fn baseline_sessions(att: &CommitAttestation) -> Vec<String> {
+        let mut v: Vec<String> = lock(&att.inner).baselines.keys().cloned().collect();
+        v.sort();
+        v
+    }
+
+    /// A probe that blocks until the test releases it, counting its calls.
+    fn blocking_probe() -> (
+        Probes,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let started_tx = Mutex::new(started_tx);
+        let probes = Probes {
+            attest: Arc::new(move |_r: AttestRequest| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = started_tx.lock().unwrap().send(());
+                let _ = release_rx.lock().unwrap().recv();
+                AcquisitionOutcome::Unavailable {
+                    reason: "released by the test".into(),
+                }
+            }),
+            head: fake_head(),
+        };
+        (probes, release_tx, started_rx, calls)
+    }
+
+    async fn wait_for_permits(att: &CommitAttestation) {
+        for _ in 0..200 {
+            if att.permits.available_permits() == MAX_CONCURRENT_PROBES {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("a probe thread never released its permit");
+    }
+
     #[tokio::test]
-    async fn an_attestation_that_outlives_its_budget_is_not_attested() {
+    async fn a_probe_that_outlives_its_budget_attests_nothing_and_keeps_its_permit_until_it_ends() {
         let (dir, repo, c0) = repo_with_head();
+        let (probes, release, started, _calls) = blocking_probe();
         let att = CommitAttestation::new(vec![dir.clone()], ON)
-            .with_budget(AcquisitionBudget::new(Duration::ZERO));
+            .with_budget(AcquisitionBudget::new(Duration::from_millis(50)))
+            .with_probes(probes);
+        att.record_baseline("s1").await;
+        assert_eq!(baseline_sessions(&att), vec!["s1".to_string()]);
+        let c1 = commit_on(&repo, "HEAD", b"c1", vec![c0]);
+
+        let row = att
+            .attest(&bare_claim("s1", &format!("I committed `{}`.", sha7(c1))))
+            .await;
+
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("probe started");
+        assert!(row.is_none(), "a timed-out read must never fabricate a row");
+        assert!(att.emitted_ids("s1").is_empty());
+        assert!(
+            att.permits.available_permits() < MAX_CONCURRENT_PROBES,
+            "the abandoned thread still counts against the concurrency bound"
+        );
+        release.send(()).unwrap();
+        wait_for_permits(&att).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn repeated_claims_in_one_session_cannot_stack_repository_reads() {
+        let (dir, repo, c0) = repo_with_head();
+        let (probes, release, started, calls) = blocking_probe();
+        let att = Arc::new(
+            CommitAttestation::new(vec![dir.clone()], ON)
+                .with_budget(AcquisitionBudget::new(Duration::from_secs(30)))
+                .with_probes(probes),
+        );
         att.record_baseline("s1").await;
         let c1 = commit_on(&repo, "HEAD", b"c1", vec![c0]);
-        let state = state_with(att).await;
-        let (verdict, _) = say(&state, "s1", &format!("I committed `{}`.", sha7(c1))).await;
-        assert_ne!(
-            verdict, "verified",
-            "a timed-out walk must never fabricate a row"
-        );
-        assert!(state.commit_attestation.emitted_ids("s1").await.is_empty());
+        let c2 = commit_on(&repo, "HEAD", b"c2", vec![c1]);
+
+        let first = {
+            let att = Arc::clone(&att);
+            let claim = bare_claim("s1", &format!("I committed `{}`.", sha7(c1)));
+            tokio::spawn(async move { att.attest(&claim).await })
+        };
+        tokio::task::spawn_blocking(move || started.recv_timeout(Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("first probe started");
+        // Same session while the first read is in flight: refused, no second read.
+        for _ in 0..3 {
+            let again = att
+                .attest(&bare_claim("s1", &format!("I committed `{}`.", sha7(c2))))
+                .await;
+            assert!(again.is_none());
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        release.send(()).unwrap();
+        assert!(first.await.unwrap().is_none());
+        wait_for_permits(&att).await;
+        // The marker is gone: the session can be attested again afterwards.
+        assert!(!lock(&att.inner).attesting.contains("s1"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn with_every_probe_permit_taken_nothing_is_read_and_nothing_is_attested() {
+        let (dir, _repo, _c0) = repo_with_head();
+        let att = CommitAttestation::new(vec![dir.clone()], ON);
+        let held = Arc::clone(&att.permits)
+            .try_acquire_many_owned(MAX_CONCURRENT_PROBES as u32)
+            .unwrap();
+        att.record_baseline("s1").await;
+        // The session got a (root-less) baseline entry, so it can never attest.
+        assert!(lock(&att.inner).baselines["s1"].1.is_empty());
+        drop(held);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn baselines_are_capped_with_oldest_first_eviction() {
+        let att = CommitAttestation::new(vec![PathBuf::from("/unused")], ON)
+            .with_probes(Probes {
+                attest: Probes::real().attest,
+                head: fake_head(),
+            })
+            .with_limits(Limits {
+                max_sessions: 2,
+                max_emitted: 8,
+                max_baselines_per_window: 100,
+            });
+        for s in ["s1", "s2", "s3"] {
+            att.record_baseline(s).await;
+        }
+        assert_eq!(
+            baseline_sessions(&att),
+            vec!["s2".to_string(), "s3".to_string()],
+            "the oldest session is evicted and, having no baseline, is never attested"
+        );
+        let claim = bare_claim("s1", "I committed `abc1234`.");
+        assert!(att.attest(&claim).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn baseline_creation_is_rate_limited() {
+        let att = CommitAttestation::new(vec![PathBuf::from("/unused")], ON)
+            .with_probes(Probes {
+                attest: Probes::real().attest,
+                head: fake_head(),
+            })
+            .with_limits(Limits {
+                max_sessions: 100,
+                max_emitted: 8,
+                max_baselines_per_window: 2,
+            });
+        for s in ["s1", "s2", "s3", "s4"] {
+            att.record_baseline(s).await;
+        }
+        assert_eq!(
+            baseline_sessions(&att),
+            vec!["s1".to_string(), "s2".to_string()],
+            "past the window's allowance a session is simply not attestable"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_emitted_allow_list_is_capped_and_an_evicted_row_is_dropped_from_it() {
+        let (dir, repo, c0) = repo_with_head();
+        let att = CommitAttestation::new(vec![dir.clone()], ON).with_limits(Limits {
+            max_sessions: 8,
+            max_emitted: 2,
+            max_baselines_per_window: 100,
+        });
+        att.record_baseline("s1").await;
+        let mut parent = c0;
+        let mut rows = Vec::new();
+        for n in 1..=3u8 {
+            let c = commit_on(&repo, "HEAD", &[b'c', b'0' + n], vec![parent]);
+            parent = c;
+            let row = att
+                .attest(&bare_claim("s1", &format!("I committed `{}`.", sha7(c))))
+                .await
+                .expect("a new commit yields a row");
+            rows.push(row.id);
+        }
+        let kept = att.emitted_ids("s1");
+        assert_eq!(kept.len(), 2);
+        assert!(!kept.contains(&rows[0]), "oldest row evicted: fail closed");
+        assert!(kept.contains(&rows[1]) && kept.contains(&rows[2]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn an_ended_session_is_no_longer_attested() {
+        let (dir, repo, c0) = repo_with_head();
+        let att = CommitAttestation::new(vec![dir.clone()], ON);
+        att.record_baseline("s1").await;
+        att.end_session("s1");
+        let c1 = commit_on(&repo, "HEAD", b"c1", vec![c0]);
+        assert!(att
+            .attest(&bare_claim("s1", &format!("I committed `{}`.", sha7(c1))))
+            .await
+            .is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reading_the_allow_list_never_takes_the_lock_when_inactive() {
+        let att = Arc::new(CommitAttestation::disabled());
+        let holder = Arc::clone(&att);
+        let _guard = lock(&holder.inner);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&att);
+        std::thread::spawn(move || {
+            let _ = tx.send(reader.emitted_ids("s1").is_empty());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
     }
 
     #[test]
