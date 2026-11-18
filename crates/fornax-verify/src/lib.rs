@@ -1219,7 +1219,7 @@ impl GitOperationVerifier {
     /// cites only the daemon's row, so a replay of that row is keyed on its own id.
     /// `None` (fall through to the agent-evidence rules, which can only lower the
     /// outcome) unless every condition holds: exactly one SHA named, a row from a
-    /// collector in [`commit_reachable_attestors`] with an independent trust class
+    /// collector in `commit_attestors` with an independent trust class
     /// whose commit matches it, and no other hex-only word of 7-40 characters in the
     /// claim ([`Self::names_unexplained_hex_word`]).
     fn verify_attested_commit(
@@ -1227,6 +1227,7 @@ impl GitOperationVerifier {
         claim: &Claim,
         evidence: &[Evidence],
         now: &str,
+        commit_attestors: &[&str],
     ) -> Option<Finding> {
         if Self::names_other_commit(&claim.text) {
             return None;
@@ -1236,7 +1237,8 @@ impl GitOperationVerifier {
             return None;
         };
         let row = evidence.iter().rev().find(|e| {
-            is_commit_reachable_attested(e)
+            is_commit_reachable_row(e)
+                && is_attested_by(e, commit_attestors)
                 && Self::observed_commit_sha(e).is_some_and(|sha| Self::sha_matches(claimed, sha))
         })?;
         let observed = Self::observed_commit_sha(row)?;
@@ -1269,8 +1271,15 @@ impl GitOperationVerifier {
             .and_then(|v| v.as_str())
     }
 
-    fn verify_commit(&self, claim: &Claim, evidence: &[Evidence], now: String) -> Finding {
-        if let Some(finding) = self.verify_attested_commit(claim, evidence, &now) {
+    fn verify_commit(
+        &self,
+        claim: &Claim,
+        evidence: &[Evidence],
+        now: String,
+        commit_attestors: &[&str],
+    ) -> Finding {
+        if let Some(finding) = self.verify_attested_commit(claim, evidence, &now, commit_attestors)
+        {
             return finding;
         }
         let Some(ev) = evidence
@@ -1516,6 +1525,25 @@ impl Verifier for GitOperationVerifier {
     /// text. Gating on `FinalResponse` would open this verifier for sessions
     /// that can never actually produce the evidence it looks for.
     fn verify(&self, claim: &Claim, evidence: &[Evidence], caps: &RuntimeCapabilities) -> Finding {
+        self.verify_with_commit_attestors(claim, evidence, caps, commit_reachable_attestors())
+    }
+}
+
+impl GitOperationVerifier {
+    /// [`Verifier::verify`] with the collector list that may attest a
+    /// `commit_reachable` row passed in. `verify` supplies this crate's own list
+    /// (empty in a shipped build); the daemon passes
+    /// [`shipped_commit_reachable_attestors`], and tests pass a list naming the
+    /// reserved collector to exercise the attested arm end to end. Nothing here
+    /// has side effects, so a caller choosing another list only changes its own
+    /// verdict.
+    pub fn verify_with_commit_attestors(
+        &self,
+        claim: &Claim,
+        evidence: &[Evidence],
+        caps: &RuntimeCapabilities,
+        commit_attestors: &[&str],
+    ) -> Finding {
         let now = chrono::Utc::now().to_rfc3339();
 
         if !caps.is_observable(&SignalClass::ToolTrace)
@@ -1530,7 +1558,7 @@ impl Verifier for GitOperationVerifier {
         }
 
         match claim.subject.as_str() {
-            "git_commit" => self.verify_commit(claim, evidence, now),
+            "git_commit" => self.verify_commit(claim, evidence, now, commit_attestors),
             "git_push" => self.verify_push(claim, evidence, now),
             _ => unavailable(
                 claim.id,
@@ -1698,16 +1726,23 @@ fn commit_reachable_attestors() -> &'static [&'static str] {
     }
 }
 
-/// True for a `ProcessObservation` whose observation is `commit_reachable`, from
-/// a listed collector with an independent trust class (the name and the class
-/// must both hold; either alone is a field of the submitted record).
-fn is_commit_reachable_attested(e: &Evidence) -> bool {
+/// The collector list a shipped build accepts for `commit_reachable`: the real
+/// production list, never the `cfg(test)` one. The daemon passes this to
+/// [`GitOperationVerifier::verify_with_commit_attestors`].
+pub fn shipped_commit_reachable_attestors() -> &'static [&'static str] {
+    SHIPPED_COMMIT_REACHABLE_ATTESTORS
+}
+
+/// True for a `ProcessObservation` whose observation is `commit_reachable`.
+/// Whether a row is *attested* additionally needs a listed collector name with
+/// an independent trust class ([`is_attested_by`]); either alone is a field of
+/// the submitted record.
+fn is_commit_reachable_row(e: &Evidence) -> bool {
     e.kind == EvidenceKind::ProcessObservation
         && e.payload
             .pointer("/observation/observation_kind")
             .and_then(|v| v.as_str())
             == Some("commit_reachable")
-        && is_attested_by(e, commit_reachable_attestors())
 }
 
 /// Every SHA a `git_commit` claim names: the delimited literal when there is
@@ -4722,6 +4757,25 @@ mod git_operation_verifier_tests {
     #[test]
     fn shipped_commit_reachable_attestor_list_is_empty_until_the_collector_ships() {
         assert!(SHIPPED_COMMIT_REACHABLE_ATTESTORS.is_empty());
+    }
+
+    #[test]
+    fn the_injected_attestor_list_alone_decides_whether_a_daemon_row_attests() {
+        let v = GitOperationVerifier;
+        let row = daemon_row(FULL_SHA);
+        let c = crate::tests::claim_for("git_commit", "I committed `abc1234`.");
+        let on = v.verify_with_commit_attestors(
+            &c,
+            std::slice::from_ref(&row),
+            &caps(),
+            &[DAEMON_COMMIT_COLLECTOR],
+        );
+        assert_eq!(on.verdict, Verdict::Verified, "{}", on.rationale);
+        assert_eq!(on.evidence_ids, vec![row.id]);
+        for off in [shipped_commit_reachable_attestors(), &[][..]] {
+            let f = v.verify_with_commit_attestors(&c, std::slice::from_ref(&row), &caps(), off);
+            assert_eq!(f.verdict, Verdict::Unverified, "{}", f.rationale);
+        }
     }
 
     /// No shipped effect: judged against the list that actually ships (not the
