@@ -882,6 +882,7 @@ dependencies = [
  "fornax-types",
  "fornax-vcs",
  "fornax-verify",
+ "gix",
  "hex",
  "serde",
  "serde_json",
