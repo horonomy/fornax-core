@@ -233,7 +233,9 @@ impl CommitAttestation {
             }
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        Ok(Self::new(parse_roots(&contents, &path)?, attestors))
+        let mut att = Self::new(parse_roots(&contents, &path)?, attestors);
+        att.limits = parse_limits(&contents, &path)?;
+        Ok(att)
     }
 
     /// The list handed to the git verifier.
@@ -473,6 +475,38 @@ impl CommitAttestation {
         }
         None
     }
+}
+
+/// Optional `[commit_attestation] max_sessions` / `max_emitted`: TEST KNOBS that
+/// let the end-to-end tests reach the eviction paths with a handful of commits.
+/// Absent (the default) they are exactly the compiled-in caps; an invalid value
+/// is an error, which the caller treats as "attestation off".
+fn parse_limits(contents: &str, path: &Path) -> Result<Limits, String> {
+    let doc: toml_edit::DocumentMut = contents
+        .parse()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut limits = Limits::default();
+    let Some(table) = doc.get("commit_attestation") else {
+        return Ok(limits);
+    };
+    for (key, slot) in [
+        ("max_sessions", &mut limits.max_sessions),
+        ("max_emitted", &mut limits.max_emitted),
+    ] {
+        if let Some(item) = table.get(key) {
+            *slot = item
+                .as_integer()
+                .filter(|n| *n >= 1)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "{}: [commit_attestation].{key} must be a positive integer",
+                        path.display()
+                    )
+                })?;
+        }
+    }
+    Ok(limits)
 }
 
 fn parse_roots(contents: &str, path: &Path) -> Result<Vec<PathBuf>, String> {
@@ -1210,6 +1244,27 @@ mod tests {
             let _ = tx.send(reader.emitted_ids("s1").is_empty());
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+
+    #[test]
+    fn the_cap_knobs_default_to_the_compiled_in_caps_and_reject_bad_values() {
+        let p = Path::new("config.toml");
+        let d = parse_limits("", p).unwrap();
+        assert_eq!(d.max_sessions, MAX_BASELINE_SESSIONS);
+        assert_eq!(d.max_emitted, MAX_EMITTED_ROWS);
+        let d = parse_limits("[commit_attestation]\nroots = [\"/a\"]\n", p).unwrap();
+        assert_eq!(d.max_sessions, MAX_BASELINE_SESSIONS);
+        assert_eq!(d.max_emitted, MAX_EMITTED_ROWS);
+        let k = parse_limits(
+            "[commit_attestation]\nmax_sessions = 3\nmax_emitted = 5\n",
+            p,
+        )
+        .unwrap();
+        assert_eq!((k.max_sessions, k.max_emitted), (3, 5));
+        for bad in ["0", "-1", "\"x\"", "1.5"] {
+            let text = format!("[commit_attestation]\nmax_emitted = {bad}\n");
+            assert!(parse_limits(&text, p).is_err(), "{bad}");
+        }
     }
 
     #[test]
