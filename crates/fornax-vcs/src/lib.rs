@@ -972,6 +972,28 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_shared_by_two_objects_is_ambiguous_and_never_new() {
+        let dir = temp_dir();
+        let (repo, c0) = repo_with_baseline(&dir);
+        let c1 = commit_with_parents(&repo, "HEAD", b"c1", vec![c0]);
+        let hex = c1.to_string();
+        // A second loose object whose id shares the commit's first 7 hex digits.
+        let twin = format!("{}{}", &hex[2..7], "0".repeat(33));
+        assert_ne!(twin, hex[2..], "fixture must name a different object");
+        std::fs::write(dir.join(".git/objects").join(&hex[..2]).join(&twin), b"x").unwrap();
+        assert_eq!(
+            resolve_new_commit(&dir, &hex[..7], Some(&c0.to_string())).unwrap(),
+            CommitResolution::Ambiguous
+        );
+        // The full id is not ambiguous and still resolves.
+        assert_eq!(
+            resolve_new_commit(&dir, &hex, Some(&c0.to_string())).unwrap(),
+            CommitResolution::NewSinceBaseline { full_sha: hex }
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_missing_or_malformed_baseline_is_an_error_not_no_baseline() {
         let dir = temp_dir();
         let (repo, c0) = repo_with_baseline(&dir);
