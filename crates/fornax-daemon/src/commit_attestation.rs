@@ -54,6 +54,8 @@ const CONFIG_FILE: &str = "config.toml";
 const MAX_BASELINE_SESSIONS: usize = 512;
 /// Emitted rows remembered (the strip allow-list); the oldest is evicted past this.
 const MAX_EMITTED_ROWS: usize = 4096;
+/// Sessions remembered as permanently non-attestable; the oldest is forgotten past this.
+const MAX_DEAD_SESSIONS: usize = 4096;
 /// New baselines allowed per [`BASELINE_WINDOW`].
 const MAX_BASELINES_PER_WINDOW: usize = 30;
 const BASELINE_WINDOW: Duration = Duration::from_secs(60);
@@ -103,6 +105,7 @@ impl Probes {
 struct Limits {
     max_sessions: usize,
     max_emitted: usize,
+    max_dead: usize,
     max_baselines_per_window: usize,
 }
 
@@ -111,6 +114,7 @@ impl Default for Limits {
         Self {
             max_sessions: MAX_BASELINE_SESSIONS,
             max_emitted: MAX_EMITTED_ROWS,
+            max_dead: MAX_DEAD_SESSIONS,
             max_baselines_per_window: MAX_BASELINES_PER_WINDOW,
         }
     }
@@ -128,6 +132,12 @@ struct Inner {
     baselines: HashMap<String, (u64, RootBaselines)>,
     /// `(session id, full sha)` to `(stamp, emitted row id)`.
     emitted: HashMap<(String, String), (u64, Uuid)>,
+    /// Sessions that can never be attested again: one of their emitted rows was
+    /// evicted, which would otherwise let the same commit be re-resolved and mint
+    /// a second row, defeating the once-per-commit replay guard. Session id to the
+    /// stamp it was added at. Capped; a forgotten entry only lets the session take
+    /// a fresh, later baseline, against which everything that already exists is old.
+    dead: HashMap<String, u64>,
     /// Sessions with a baseline read in flight / an attestation in flight.
     baselining: HashSet<String>,
     attesting: HashSet<String>,
@@ -272,7 +282,10 @@ impl CommitAttestation {
         }
         {
             let mut inner = lock(&self.inner);
-            if inner.baselines.contains_key(session_id) || inner.baselining.contains(session_id) {
+            if inner.baselines.contains_key(session_id)
+                || inner.baselining.contains(session_id)
+                || inner.dead.contains_key(session_id)
+            {
                 return;
             }
             let now = Instant::now();
@@ -298,6 +311,7 @@ impl CommitAttestation {
             baseline: true,
         };
         let mut recorded = Vec::new();
+        let mut incomplete = false;
         for root in &self.roots {
             let head = Arc::clone(&self.probes.head);
             let probe_root = root.clone();
@@ -308,8 +322,13 @@ impl CommitAttestation {
                     error = %e,
                     "no commit baseline recorded for this root; its commits will not be attested"
                 ),
-                None => {}
+                // Timed out or no thread free: say nothing, so that a later
+                // announcement can try again.
+                None => incomplete = true,
             }
+        }
+        if incomplete {
+            return;
         }
         let mut inner = lock(&self.inner);
         let stamp = inner.tick();
@@ -371,6 +390,9 @@ impl CommitAttestation {
         let claimed = claimed.to_ascii_lowercase();
         let baselines = {
             let mut inner = lock(&self.inner);
+            if inner.dead.contains_key(&claim.session_id) {
+                return None;
+            }
             let baselines = inner.baselines.get(&claim.session_id)?.1.clone();
             if inner
                 .emitted
@@ -407,24 +429,39 @@ impl CommitAttestation {
                         .map(str::to_string)?;
                     let mut inner = lock(&self.inner);
                     let stamp = inner.tick();
-                    if inner
-                        .emitted
-                        .insert((claim.session_id.clone(), sha), (stamp, row.id))
-                        .is_some()
-                    {
+                    let key = (claim.session_id.clone(), sha);
+                    if inner.emitted.contains_key(&key) {
                         // An earlier row for this commit exists; keep one.
                         return None;
                     }
+                    inner.emitted.insert(key, (stamp, row.id));
                     while inner.emitted.len() > self.limits.max_emitted {
                         let oldest = inner
                             .emitted
                             .iter()
                             .min_by_key(|(_, (stamp, _))| *stamp)
                             .map(|(k, _)| k.clone());
-                        match oldest {
-                            Some(k) => inner.emitted.remove(&k),
-                            None => break,
-                        };
+                        let Some(k) = oldest else { break };
+                        inner.emitted.remove(&k);
+                        // Forgetting a row would let the same commit be resolved
+                        // again and given a fresh id, so the cross-turn replay
+                        // guard could no longer see it. Close that door: this
+                        // session never attests again.
+                        let session = k.0;
+                        inner.baselines.remove(&session);
+                        let stamp = inner.tick();
+                        inner.dead.insert(session, stamp);
+                        while inner.dead.len() > self.limits.max_dead {
+                            let oldest_dead = inner
+                                .dead
+                                .iter()
+                                .min_by_key(|(_, stamp)| **stamp)
+                                .map(|(k, _)| k.clone());
+                            match oldest_dead {
+                                Some(k) => inner.dead.remove(&k),
+                                None => break,
+                            };
+                        }
                     }
                     return Some(*row);
                 }
@@ -985,16 +1022,90 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn with_every_probe_permit_taken_nothing_is_read_and_nothing_is_attested() {
-        let (dir, _repo, _c0) = repo_with_head();
+    async fn with_every_probe_permit_taken_no_baseline_is_stored_so_a_later_announcement_retries() {
+        let (dir, repo, c0) = repo_with_head();
         let att = CommitAttestation::new(vec![dir.clone()], ON);
         let held = Arc::clone(&att.permits)
             .try_acquire_many_owned(MAX_CONCURRENT_PROBES as u32)
             .unwrap();
         att.record_baseline("s1").await;
-        // The session got a (root-less) baseline entry, so it can never attest.
-        assert!(lock(&att.inner).baselines["s1"].1.is_empty());
+        assert!(
+            baseline_sessions(&att).is_empty(),
+            "a read that could not run must not leave a baseline behind"
+        );
         drop(held);
+        att.record_baseline("s1").await;
+        assert_eq!(baseline_sessions(&att), vec!["s1".to_string()]);
+        let c1 = commit_on(&repo, "HEAD", b"c1", vec![c0]);
+        assert!(att
+            .attest(&bare_claim("s1", &format!("I committed `{}`.", sha7(c1))))
+            .await
+            .is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_baseline_read_that_times_out_leaves_no_baseline() {
+        let (dir, _repo, _c0) = repo_with_head();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let att = CommitAttestation::new(vec![dir.clone()], ON)
+            .with_budget(AcquisitionBudget::new(Duration::from_millis(50)))
+            .with_probes(Probes {
+                attest: Probes::real().attest,
+                head: Arc::new(move |_| {
+                    let _ = release_rx.lock().unwrap().recv();
+                    Ok(None)
+                }),
+            });
+        att.record_baseline("s1").await;
+        assert!(baseline_sessions(&att).is_empty());
+        release_tx.send(()).unwrap();
+        wait_for_permits(&att).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn an_evicted_emitted_row_closes_its_session_so_the_commit_cannot_be_attested_twice() {
+        let (dir, repo, c0) = repo_with_head();
+        let state = state_with(
+            CommitAttestation::new(vec![dir.clone()], ON).with_limits(Limits {
+                max_sessions: 8,
+                max_emitted: 1,
+                max_dead: 8,
+                max_baselines_per_window: 100,
+            }),
+        )
+        .await;
+        state.commit_attestation.record_baseline("s1").await;
+        let c1 = commit_on(&repo, "HEAD", b"c1", vec![c0]);
+        let c2 = commit_on(&repo, "HEAD", b"c2", vec![c1]);
+        let first = format!("I committed `{}`.", sha7(c1));
+
+        assert_eq!(say(&state, "s1", &first).await.0, "verified");
+        // A second commit's row pushes the first one out of the one-row allow-list.
+        assert_eq!(
+            say(&state, "s1", &format!("I committed `{}`.", sha7(c2)))
+                .await
+                .0,
+            "verified"
+        );
+        assert_eq!(reserved_rows(&state, "s1").await.len(), 2);
+        assert!(lock(&state.commit_attestation.inner)
+            .dead
+            .contains_key("s1"));
+
+        // The first commit claimed again from another turn: no new row, not Verified.
+        let (again, _) = say(&state, "s1", &first).await;
+        assert_ne!(again, "verified");
+        assert_eq!(
+            reserved_rows(&state, "s1").await.len(),
+            2,
+            "no second row is minted for an already attested commit"
+        );
+        // And a fresh announcement cannot reopen the session.
+        state.commit_attestation.record_baseline("s1").await;
+        assert!(baseline_sessions(&state.commit_attestation).is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1008,6 +1119,7 @@ mod tests {
             .with_limits(Limits {
                 max_sessions: 2,
                 max_emitted: 8,
+                max_dead: 8,
                 max_baselines_per_window: 100,
             });
         for s in ["s1", "s2", "s3"] {
@@ -1032,6 +1144,7 @@ mod tests {
             .with_limits(Limits {
                 max_sessions: 100,
                 max_emitted: 8,
+                max_dead: 8,
                 max_baselines_per_window: 2,
             });
         for s in ["s1", "s2", "s3", "s4"] {
@@ -1050,6 +1163,7 @@ mod tests {
         let att = CommitAttestation::new(vec![dir.clone()], ON).with_limits(Limits {
             max_sessions: 8,
             max_emitted: 2,
+            max_dead: 8,
             max_baselines_per_window: 100,
         });
         att.record_baseline("s1").await;
