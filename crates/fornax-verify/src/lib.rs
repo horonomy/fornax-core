@@ -4588,6 +4588,16 @@ mod git_operation_verifier_tests {
         assert!(SHIPPED_COMMIT_REACHABLE_ATTESTORS.is_empty());
     }
 
+    /// No shipped effect: judged against the list that actually ships (not the
+    /// cfg(test) one), a well-formed daemon row attests nothing, so PR1 cannot
+    /// change any production verdict.
+    #[test]
+    fn a_daemon_row_attests_nothing_against_the_shipped_list() {
+        let row = daemon_row(FULL_SHA);
+        assert!(!is_attested_by(&row, SHIPPED_COMMIT_REACHABLE_ATTESTORS));
+        assert!(is_attested_by(&row, commit_reachable_attestors()));
+    }
+
     fn push_evidence(outcome: &str, branch: Option<&str>) -> Evidence {
         vcs_evidence(serde_json::json!({
             "observation_kind": "vcs_operation",
