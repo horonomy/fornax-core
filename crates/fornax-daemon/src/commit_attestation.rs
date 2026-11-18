@@ -116,13 +116,16 @@ impl Default for Limits {
     }
 }
 
+/// `(root, HEAD at the first announcement)` for each configured root.
+type RootBaselines = Vec<(PathBuf, Option<String>)>;
+
 #[derive(Default)]
 struct Inner {
     /// Monotonic stamp for oldest-first eviction.
     clock: u64,
     /// session id to `(stamp, [(root, HEAD at the first announcement)])`; a
     /// `None` head is a repository with no commits yet (every later commit is new).
-    baselines: HashMap<String, (u64, Vec<(PathBuf, Option<String>)>)>,
+    baselines: HashMap<String, (u64, RootBaselines)>,
     /// `(session id, full sha)` to `(stamp, emitted row id)`.
     emitted: HashMap<(String, String), (u64, Uuid)>,
     /// Sessions with a baseline read in flight / an attestation in flight.
