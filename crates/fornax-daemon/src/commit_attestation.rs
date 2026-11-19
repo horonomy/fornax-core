@@ -490,7 +490,7 @@ fn parse_limits(contents: &str, path: &Path) -> Result<Limits, String> {
         ("max_emitted", &mut limits.max_emitted),
     ] {
         if let Some(item) = table.get(key) {
-            *slot = item
+            let requested = item
                 .as_integer()
                 .filter(|n| *n >= 1)
                 .and_then(|n| usize::try_from(n).ok())
@@ -500,6 +500,8 @@ fn parse_limits(contents: &str, path: &Path) -> Result<Limits, String> {
                         path.display()
                     )
                 })?;
+            // A knob may only narrow the compiled-in cap, never widen it.
+            *slot = requested.min(*slot);
         }
     }
     Ok(limits)
@@ -1283,6 +1285,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!((k.max_sessions, k.max_emitted), (3, 5));
+        // A knob can only narrow the caps.
+        let wide = parse_limits(
+            "[commit_attestation]\nmax_sessions = 99999999\nmax_emitted = 99999999\n",
+            p,
+        )
+        .unwrap();
+        assert_eq!(wide.max_sessions, MAX_BASELINE_SESSIONS);
+        assert_eq!(wide.max_emitted, MAX_EMITTED_ROWS);
         for bad in ["0", "-1", "\"x\"", "1.5"] {
             let text = format!("[commit_attestation]\nmax_emitted = {bad}\n");
             assert!(parse_limits(&text, p).is_err(), "{bad}");
