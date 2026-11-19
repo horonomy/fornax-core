@@ -385,11 +385,7 @@ impl CommitAttestation {
         if !self.is_active() || claim.subject != "git_commit" {
             return None;
         }
-        let shas = fornax_verify::claimed_commit_shas(&claim.text);
-        let [claimed] = shas.as_slice() else {
-            return None;
-        };
-        let claimed = claimed.to_ascii_lowercase();
+        let claimed = fornax_verify::attestable_commit_sha(&claim.text)?.to_ascii_lowercase();
         let baselines = {
             let mut inner = lock(&self.inner);
             if inner.dead.contains_key(&claim.session_id) {
@@ -1216,6 +1212,32 @@ mod tests {
         assert_eq!(kept.len(), 2);
         assert!(!kept.contains(&rows[0]), "oldest row evicted: fail closed");
         assert!(kept.contains(&rows[1]) && kept.contains(&rows[2]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_claim_the_verifier_would_refuse_costs_no_repository_read() {
+        let (dir, repo, c0) = repo_with_head();
+        let (probes, _release, _started, calls) = blocking_probe();
+        let att = CommitAttestation::new(vec![dir.clone()], ON).with_probes(probes);
+        att.record_baseline("s1").await;
+        let c1 = commit_on(&repo, "HEAD", b"c1", vec![c0]);
+        let c2 = commit_on(&repo, "HEAD", b"c2", vec![c1]);
+        for text in [
+            format!("I committed a revert of `{}`.", sha7(c1)),
+            format!("I committed `{}` and `{}`.", sha7(c1), sha7(c2)),
+            format!("I committed on top of `{}`.", sha7(c2)),
+        ] {
+            assert!(
+                att.attest(&bare_claim("s1", &text)).await.is_none(),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no probe may run for a claim that cannot be attested"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
