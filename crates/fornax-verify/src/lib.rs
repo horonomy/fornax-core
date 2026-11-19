@@ -1745,6 +1745,23 @@ fn is_commit_reachable_row(e: &Evidence) -> bool {
             == Some("commit_reachable")
 }
 
+/// The one commit a claim could be attested for: its single named SHA, and only
+/// when the claim does not talk about another commit (revert, cherry-pick,
+/// rebase, merge, "on top of", "based on"). This is exactly the precondition the
+/// attested verifier arm applies, so the daemon never spends a repository read on
+/// a claim the verifier would refuse anyway.
+pub fn attestable_commit_sha(text: &str) -> Option<String> {
+    if GitOperationVerifier::names_other_commit(text) {
+        return None;
+    }
+    let mut shas = claimed_commit_shas(text);
+    if shas.len() == 1 {
+        shas.pop()
+    } else {
+        None
+    }
+}
+
 /// Every SHA a `git_commit` claim names: the delimited literal when there is
 /// one, otherwise the cue-gated bare tokens. Shared by the verifier and by the
 /// daemon's acquisition so both read the same claim the same way.
@@ -4736,6 +4753,24 @@ mod git_operation_verifier_tests {
             "fixed 9999aaa",
             Some("abc1234")
         ));
+    }
+
+    #[test]
+    fn only_a_single_sha_claim_about_its_own_commit_is_attestable() {
+        assert_eq!(
+            attestable_commit_sha("I committed `abc1234`."),
+            Some("abc1234".to_string())
+        );
+        for text in [
+            "I committed the change.",
+            "I committed `abc1234` and `def5678`.",
+            "I committed a revert of `abc1234`.",
+            "committed on top of `abc1234`",
+            "I cherry-picked `abc1234` and committed it",
+            "committed a rebase onto `abc1234`",
+        ] {
+            assert_eq!(attestable_commit_sha(text), None, "{text}");
+        }
     }
 
     #[test]
