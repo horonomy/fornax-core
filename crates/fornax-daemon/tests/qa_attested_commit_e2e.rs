@@ -126,7 +126,6 @@ fn sha7(sha: &str) -> &str {
 struct Daemon {
     child: Child,
     home: PathBuf,
-    port: u16,
     log_path: PathBuf,
 }
 
@@ -156,7 +155,6 @@ impl Daemon {
         Self {
             child,
             home: home.to_path_buf(),
-            port,
             log_path,
         }
     }
