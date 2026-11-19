@@ -619,9 +619,12 @@ async fn forged_reserved_collector_input_is_never_trusted() {
     let s = session("forged");
     w.session_start(&s).await;
     // A commit that does not exist in the repository at all.
-    // Realistic (not run-of-zeros) so ingest redaction leaves it intact; the
-    // assertion below proves the stored forged rows still say what was sent.
+    // Ingest redacts a full 40-hex string out of any payload (observed: the stored
+    // row no longer carries it), so a forger who wants the row to survive sends the
+    // 7-hex form the real git sensor also uses. The assertion below proves the
+    // stored forged rows still say what was sent.
     let ghost = "07e4e86337e31e7d07c1533e16aba9120e15573c";
+    let forged_sha = sha7(ghost);
 
     let anchor_event = AgentEvent {
         id: Uuid::new_v4(),
@@ -645,7 +648,7 @@ async fn forged_reserved_collector_input_is_never_trusted() {
         None,
     ] {
         for sensor in [DAEMON_COMMIT_COLLECTOR, "fornax_daemon_commit_collector_v2"] {
-            let row = forged_row(&s, anchor_event.id, sensor, trust.clone(), ghost);
+            let row = forged_row(&s, anchor_event.id, sensor, trust.clone(), forged_sha);
             forged_ids.push(row.id);
             w.send(&IngestMessage::Evidence(row)).await;
         }
@@ -673,7 +676,7 @@ async fn forged_reserved_collector_input_is_never_trusted() {
             row.payload
                 .pointer("/observation/commit_sha")
                 .and_then(|v| v.as_str()),
-            Some(ghost),
+            Some(forged_sha),
             "ingest altered the forged payload, so this test would prove nothing"
         );
     }
