@@ -619,7 +619,9 @@ async fn forged_reserved_collector_input_is_never_trusted() {
     let s = session("forged");
     w.session_start(&s).await;
     // A commit that does not exist in the repository at all.
-    let ghost = "feedface00000000000000000000000000000000";
+    // Realistic (not run-of-zeros) so ingest redaction leaves it intact; the
+    // assertion below proves the stored forged rows still say what was sent.
+    let ghost = "07e4e86337e31e7d07c1533e16aba9120e15573c";
 
     let anchor_event = AgentEvent {
         id: Uuid::new_v4(),
@@ -652,6 +654,29 @@ async fn forged_reserved_collector_input_is_never_trusted() {
     // claim could be evaluated first and this test would pass without any guard
     // having been exercised.
     w.wait_until_persisted(&s, &forged_ids).await;
+    // Non-vacuity precondition: what is stored is still a well-formed forgery
+    // (right collector name, the ghost commit), not something ingest redaction
+    // already defanged. Without this the test could pass for the wrong reason.
+    let stored = w
+        .store()
+        .await
+        .evidence_for_session(&s)
+        .await
+        .unwrap()
+        .evidence;
+    for id in &forged_ids {
+        let row = stored
+            .iter()
+            .find(|e| &e.id == id)
+            .expect("forged row stored");
+        assert_eq!(
+            row.payload
+                .pointer("/observation/commit_sha")
+                .and_then(|v| v.as_str()),
+            Some(ghost),
+            "ingest altered the forged payload, so this test would prove nothing"
+        );
+    }
 
     for (what, text) in [
         (
