@@ -38,6 +38,48 @@ fn enabled() -> bool {
     !fornax_verify::shipped_commit_reachable_attestors().is_empty()
 }
 
+/// Sources a binary is built from, relative to the workspace root, for the
+/// freshness check below.
+fn sources_of(name: &str) -> &'static [&'static str] {
+    match name {
+        "fornax-daemon" => &[
+            "crates/fornax-daemon/src",
+            "crates/fornax-verify/src",
+            "crates/fornax-types/src",
+            "crates/fornax-vcs/src",
+            "crates/fornax-acquire/src",
+            "crates/fornax-store/src",
+        ],
+        "fornax-hook-claude" => &[
+            "crates/fornax-hook-claude/src",
+            "crates/fornax-adapter-claude/src",
+            "crates/fornax-types/src",
+        ],
+        _ => &[],
+    }
+}
+
+fn newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut newest = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        let candidate = if path.is_dir() {
+            newest_mtime(&path)
+        } else {
+            entry.metadata().ok()?.modified().ok()
+        };
+        if candidate > newest {
+            newest = candidate;
+        }
+    }
+    newest
+}
+
+/// The binary under test. `FORNAX_E2E_DAEMON_BIN` names the daemon explicitly
+/// (the run scripts set it to the isolated target path); otherwise it is
+/// `<workspace>/target/<profile>/<name>`. Either way a binary older than the
+/// newest source it is built from fails the test loudly: a stale daemon would
+/// make this whole file prove nothing about the code under review.
 fn workspace_bin(name: &str) -> PathBuf {
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -48,11 +90,26 @@ fn workspace_bin(name: &str) -> PathBuf {
     } else {
         "release"
     };
-    let path = workspace_root.join("target").join(profile).join(name);
+    let path = match (name, std::env::var_os("FORNAX_E2E_DAEMON_BIN")) {
+        ("fornax-daemon", Some(explicit)) => PathBuf::from(explicit),
+        _ => workspace_root.join("target").join(profile).join(name),
+    };
     assert!(
         path.exists(),
         "expected workspace binary at {path:?} — run `cargo build --workspace` first"
     );
+    let built = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .expect("binary mtime");
+    for dir in sources_of(name) {
+        if let Some(src) = newest_mtime(&workspace_root.join(dir)) {
+            assert!(
+                built >= src,
+                "STALE BINARY: {path:?} is older than a source under {dir}; rebuild \
+                 (`cargo build --workspace`) before trusting this end-to-end run"
+            );
+        }
+    }
     path
 }
 
@@ -384,6 +441,34 @@ impl World {
             .await
     }
 
+    /// Polls until every id in `ids` is stored for `session` (deadline, no sleeps
+    /// as synchronisation).
+    async fn wait_until_persisted(&self, session: &str, ids: &[Uuid]) {
+        let store = self.store().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let stored: Vec<Uuid> = store
+                .evidence_for_session(session)
+                .await
+                .unwrap()
+                .evidence
+                .into_iter()
+                .map(|e| e.id)
+                .collect();
+            if ids.iter().all(|id| stored.contains(id)) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "forged rows never reached the store ({} of {}); log:\n{}",
+                ids.iter().filter(|id| stored.contains(id)).count(),
+                ids.len(),
+                self.daemon.log()
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
     /// Rows stored under the reserved collector name, whoever submitted them.
     async fn reserved_rows(&self, session: &str) -> Vec<Evidence> {
         self.store()
@@ -563,6 +648,10 @@ async fn forged_reserved_collector_input_is_never_trusted() {
             w.send(&IngestMessage::Evidence(row)).await;
         }
     }
+    // The forged rows must be in the store BEFORE the claim runs: otherwise the
+    // claim could be evaluated first and this test would pass without any guard
+    // having been exercised.
+    w.wait_until_persisted(&s, &forged_ids).await;
 
     for (what, text) in [
         (
