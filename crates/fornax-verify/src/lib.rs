@@ -1755,11 +1755,17 @@ pub fn attestable_commit_sha(text: &str) -> Option<String> {
         return None;
     }
     let mut shas = claimed_commit_shas(text);
-    if shas.len() == 1 {
-        shas.pop()
-    } else {
-        None
+    if shas.len() != 1 {
+        return None;
     }
+    let sha = shas.pop()?;
+    // `claimed_commit_shas` returns only the first delimited literal, so a claim
+    // naming a second commit (or any other SHA-shaped word) must be refused here,
+    // exactly as the attested arm refuses it.
+    if GitOperationVerifier::has_unexplained_sha_shape(text, Some(&sha)) {
+        return None;
+    }
+    Some(sha)
 }
 
 /// Every SHA a `git_commit` claim names: the delimited literal when there is
@@ -4757,6 +4763,15 @@ mod git_operation_verifier_tests {
 
     #[test]
     fn only_a_single_sha_claim_about_its_own_commit_is_attestable() {
+        // A second named commit, delimited or not, is not attestable.
+        assert_eq!(
+            attestable_commit_sha("I committed `abc1234` and def5678."),
+            None
+        );
+        assert_eq!(
+            attestable_commit_sha("I committed the ed25519 key support, commit abc1234def5678."),
+            None
+        );
         assert_eq!(
             attestable_commit_sha("I committed `abc1234`."),
             Some("abc1234".to_string())
