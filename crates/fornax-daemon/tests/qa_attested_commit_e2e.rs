@@ -67,9 +67,9 @@ fn workspace_metadata(workspace_root: &Path) -> &'static serde_json::Value {
 }
 
 /// Every path a binary is built from, derived (not hand-listed) from the
-/// workspace's own dependency graph: the package's `src` and `build.rs`, the
-/// same for every normal or build dependency reachable through a `path`
-/// dependency, each manifest, and the workspace manifest and lockfile. Panics
+/// workspace's own dependency graph: the package that builds the binary (found
+/// by its `bin` target), its `src` and `build.rs`, the same for every normal or
+/// build dependency reachable through a `path` dependency, each manifest, and the workspace manifest and lockfile. Panics
 /// (fails closed) if the package is unknown, a path dependency is not a
 /// workspace member, or a listed source directory does not exist.
 fn sources_of(workspace_root: &Path, name: &str) -> Vec<PathBuf> {
@@ -92,8 +92,19 @@ fn sources_of(workspace_root: &Path, name: &str) -> Vec<PathBuf> {
     };
     let root_pkg = packages
         .iter()
-        .find(|p| p["name"] == name)
-        .unwrap_or_else(|| panic!("STALE-BINARY GUARD: no workspace package named {name}"));
+        .find(|p| {
+            p["targets"].as_array().is_some_and(|targets| {
+                targets.iter().any(|t| {
+                    t["name"] == name
+                        && t["kind"]
+                            .as_array()
+                            .is_some_and(|k| k.iter().any(|k| k == "bin"))
+                })
+            })
+        })
+        .unwrap_or_else(|| {
+            panic!("STALE-BINARY GUARD: no workspace package builds a binary named {name}")
+        });
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut queue = vec![dir_of(root_pkg)];
     while let Some(dir) = queue.pop() {
