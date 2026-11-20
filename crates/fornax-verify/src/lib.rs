@@ -4778,6 +4778,17 @@ mod git_operation_verifier_tests {
             Some("abc1234".to_string())
         );
         for text in [
+            "I committed `abc1234` and fixed 1234567.",
+            "I committed `abc1234` and deadbee.",
+            "I committed `abc1234` and DEADBEE.",
+        ] {
+            assert_eq!(attestable_commit_sha(text), None, "{text}");
+        }
+        assert_eq!(
+            attestable_commit_sha("I committed `abc1234` and fixed 123456."),
+            Some("abc1234".to_string())
+        );
+        for text in [
             "I committed the change.",
             "I committed `abc1234` and `def5678`.",
             "I committed a revert of `abc1234`.",
