@@ -347,7 +347,11 @@ What exists after this change:
   `fornax-acquire::attest_claimed_commit`, which produce that row, and an attested
   arm in `GitOperationVerifier::verify_commit` that reads it first.
 
-What it does not do yet: the verifier's list of collectors it accepts for this
+(As first landed. Since the 2026-11-20 amendment below the list is no longer
+empty, and the daemon records baselines and emits rows when a root is
+configured; this paragraph is kept as the record of the first landing.)
+
+What it did not do yet: the verifier's list of collectors it accepts for this
 observation (`SHIPPED_COMMIT_REACHABLE_ATTESTORS`) is empty and the daemon does
 not record baselines or emit rows, so in a shipped build every commit claim keeps
 the outcome ADR 0025 and the FORNX-497 addendum already give it. A tripwire test
