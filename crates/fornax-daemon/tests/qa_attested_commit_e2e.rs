@@ -38,38 +38,120 @@ fn enabled() -> bool {
     !fornax_verify::shipped_commit_reachable_attestors().is_empty()
 }
 
-/// Sources a binary is built from, relative to the workspace root, for the
-/// freshness check below.
-fn sources_of(name: &str) -> &'static [&'static str] {
-    match name {
-        "fornax-daemon" => &[
-            "crates/fornax-daemon/src",
-            "crates/fornax-verify/src",
-            "crates/fornax-types/src",
-            "crates/fornax-vcs/src",
-            "crates/fornax-acquire/src",
-            "crates/fornax-store/src",
-        ],
-        "fornax-hook-claude" => &[
-            "crates/fornax-hook-claude/src",
-            "crates/fornax-adapter-claude/src",
-            "crates/fornax-types/src",
-        ],
-        _ => &[],
-    }
+/// `cargo metadata` of the workspace, read once. The freshness check below
+/// fails closed on it: if it cannot be read or parsed, no end-to-end result in
+/// this file may be trusted, so it panics rather than guess a source list.
+fn workspace_metadata(workspace_root: &Path) -> &'static serde_json::Value {
+    static METADATA: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    METADATA.get_or_init(|| {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let out = Command::new(cargo)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--no-deps",
+                "--offline",
+            ])
+            .current_dir(workspace_root)
+            .output()
+            .expect("STALE-BINARY GUARD: cannot run `cargo metadata`");
+        assert!(
+            out.status.success(),
+            "STALE-BINARY GUARD: `cargo metadata` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout)
+            .expect("STALE-BINARY GUARD: `cargo metadata` output is not JSON")
+    })
 }
 
-fn newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
-    let mut newest = None;
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let path = entry.path();
-        let candidate = if path.is_dir() {
-            newest_mtime(&path)
-        } else {
-            entry.metadata().ok()?.modified().ok()
-        };
-        if candidate > newest {
-            newest = candidate;
+/// Every path a binary is built from, derived (not hand-listed) from the
+/// workspace's own dependency graph: the package's `src` and `build.rs`, the
+/// same for every normal or build dependency reachable through a `path`
+/// dependency, each manifest, and the workspace manifest and lockfile. Panics
+/// (fails closed) if the package is unknown, a path dependency is not a
+/// workspace member, or a listed source directory does not exist.
+fn sources_of(workspace_root: &Path, name: &str) -> Vec<PathBuf> {
+    let packages = workspace_metadata(workspace_root)["packages"]
+        .as_array()
+        .expect("STALE-BINARY GUARD: metadata has no packages");
+    let dir_of = |pkg: &serde_json::Value| -> PathBuf {
+        Path::new(pkg["manifest_path"].as_str().expect("manifest_path"))
+            .parent()
+            .expect("manifest dir")
+            .to_path_buf()
+    };
+    let by_dir = |dir: &Path| -> &serde_json::Value {
+        packages
+            .iter()
+            .find(|p| dir_of(p) == dir)
+            .unwrap_or_else(|| {
+                panic!("STALE-BINARY GUARD: path dependency {dir:?} is not a workspace member")
+            })
+    };
+    let root_pkg = packages
+        .iter()
+        .find(|p| p["name"] == name)
+        .unwrap_or_else(|| panic!("STALE-BINARY GUARD: no workspace package named {name}"));
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut queue = vec![dir_of(root_pkg)];
+    while let Some(dir) = queue.pop() {
+        if seen.contains(&dir) {
+            continue;
+        }
+        let pkg = by_dir(&dir);
+        for dep in pkg["dependencies"].as_array().expect("dependencies") {
+            if dep["kind"] == "dev" {
+                continue;
+            }
+            if let Some(path) = dep["path"].as_str() {
+                queue.push(PathBuf::from(path));
+            }
+        }
+        seen.push(dir);
+    }
+    let mut out = vec![
+        workspace_root.join("Cargo.toml"),
+        workspace_root.join("Cargo.lock"),
+    ];
+    for dir in seen {
+        let src = dir.join("src");
+        assert!(
+            src.is_dir(),
+            "STALE-BINARY GUARD: source directory {src:?} is missing"
+        );
+        out.push(src);
+        out.push(dir.join("Cargo.toml"));
+        let build_rs = dir.join("build.rs");
+        if build_rs.exists() {
+            out.push(build_rs);
+        }
+    }
+    for path in &out {
+        assert!(
+            path.exists(),
+            "STALE-BINARY GUARD: listed source {path:?} is missing"
+        );
+    }
+    out
+}
+
+/// Newest modification time of a file, or of anything under a directory.
+/// Fails closed: an entry whose time cannot be read panics instead of being
+/// skipped, because a skipped source would let a stale binary pass.
+fn newest_mtime(path: &Path) -> std::time::SystemTime {
+    let meta = std::fs::metadata(path)
+        .unwrap_or_else(|e| panic!("STALE-BINARY GUARD: cannot stat {path:?}: {e}"));
+    let mut newest = meta
+        .modified()
+        .unwrap_or_else(|e| panic!("STALE-BINARY GUARD: no mtime for {path:?}: {e}"));
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(path)
+            .unwrap_or_else(|e| panic!("STALE-BINARY GUARD: cannot read {path:?}: {e}"))
+        {
+            let entry = entry.expect("STALE-BINARY GUARD: unreadable directory entry");
+            newest = newest.max(newest_mtime(&entry.path()));
         }
     }
     newest
@@ -101,14 +183,12 @@ fn workspace_bin(name: &str) -> PathBuf {
     let built = std::fs::metadata(&path)
         .and_then(|m| m.modified())
         .expect("binary mtime");
-    for dir in sources_of(name) {
-        if let Some(src) = newest_mtime(&workspace_root.join(dir)) {
-            assert!(
-                built >= src,
-                "STALE BINARY: {path:?} is older than a source under {dir}; rebuild \
-                 (`cargo build --workspace`) before trusting this end-to-end run"
-            );
-        }
+    for source in sources_of(workspace_root, name) {
+        assert!(
+            built >= newest_mtime(&source),
+            "STALE BINARY: {path:?} is older than a source under {source:?}; rebuild \
+             (`cargo build --workspace`) before trusting this end-to-end run"
+        );
     }
     path
 }
