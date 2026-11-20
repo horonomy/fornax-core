@@ -64,8 +64,10 @@ fn workspace_metadata(workspace_root: &Path) -> &'static serde_json::Value {
 
 /// Every path a binary is built from, derived (not hand-listed) from the
 /// workspace's own dependency graph: the package that builds the binary (found
-/// by its `bin` target), its `src` and `build.rs`, the same for every normal or
-/// build dependency reachable through a `path` dependency, each manifest, and the workspace manifest and lockfile. Panics
+/// by its `bin` target) and every entry of its directory except `tests`, `benches`,
+/// `examples` and `target` (so `src`, `migrations`, `build.rs`, fixtures and the
+/// manifest), the same for every normal or build dependency reachable through a
+/// `path` dependency, and the workspace manifest and lockfile. Panics
 /// (fails closed) if the package is unknown, a path dependency is not a
 /// workspace member, or a listed source directory does not exist.
 fn sources_of(workspace_root: &Path, name: &str) -> Vec<PathBuf> {
@@ -128,11 +130,23 @@ fn sources_of(workspace_root: &Path, name: &str) -> Vec<PathBuf> {
             src.is_dir(),
             "STALE-BINARY GUARD: source directory {src:?} is missing"
         );
-        out.push(src);
-        out.push(dir.join("Cargo.toml"));
-        let build_rs = dir.join("build.rs");
-        if build_rs.exists() {
-            out.push(build_rs);
+        // Everything in a crate directory except test/bench/example code and
+        // build output can reach the binary (`migrations/`, `fixtures/`, a
+        // `plugin/` embedded with `include_str!`, `build.rs`, the manifest), so
+        // the list is a deny-list: an input this file does not know about is
+        // watched, never skipped.
+        for entry in std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("STALE-BINARY GUARD: cannot read {dir:?}: {e}"))
+        {
+            let entry = entry.expect("STALE-BINARY GUARD: unreadable directory entry");
+            let file_name = entry.file_name();
+            if ["tests", "benches", "examples", "target"]
+                .iter()
+                .any(|skip| file_name == *skip)
+            {
+                continue;
+            }
+            out.push(entry.path());
         }
     }
     for path in &out {
