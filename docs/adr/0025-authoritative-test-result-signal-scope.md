@@ -351,3 +351,14 @@ fails the moment that list gains a name. Turning it on (the daemon wiring and a
 non-empty list) reverses this ADR's "no shipped claim class can reach `Verified`"
 consequence for one claim class, so it needs the founder's decision on what
 `Verified` then means and its limits; it ships as a separate change.
+
+What an attested `Verified` for a commit would prove, once enabled: the claim
+names exactly one commit-shaped token and it is the commit the daemon observed
+as new and reachable from `HEAD`. "Commit-shaped" for that cap is any hex-only
+word of 7 to 40 characters (case-insensitive), including one that is all digits
+(`1234567`) or all letters (`deadbee`); the narrower digit-and-letter rule that
+the non-attested `Contradicted`/`Review` logic uses (FORNX-500/FORNX-502) is not
+applied there and is unchanged. The cost is accepted on purpose: an ordinary
+word such as `defaced` or a bare 7+ digit number in an otherwise truthful claim
+yields `Review` instead of `Verified`. That fails closed (a false `Review`),
+never open (a false `Verified`).
