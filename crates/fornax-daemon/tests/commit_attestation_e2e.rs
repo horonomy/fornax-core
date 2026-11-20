@@ -1,12 +1,12 @@
-//! FORNX-501: real-binary end-to-end proof of the daemon's commit attestation.
+//! FORNX-501: real-binary end-to-end proof of the daemon's commit attestation,
+//! as it ships (owner decision D1/D2, ADR 0025 amendment 2026-11-20).
 //!
-//! One file, two meanings, decided by the build under test:
-//! `enabled = !fornax_verify::shipped_commit_reachable_attestors().is_empty()`.
-//! - NOT enabled (every branch that can ship): each scenario asserts the inverse,
-//!   i.e. no claim is ever `Verified` and no reserved-collector row is ever stored,
-//!   even with a root configured and a genuine new commit in the repository.
-//! - Enabled (the throw-away QA rehearsal branch only): each scenario asserts the
-//!   positive result and the guards that sit around it.
+//! The attestor list is the real shipped one (exactly the daemon collector); no
+//! build-time switch changes what is asserted. With a repository root configured
+//! a genuine new commit is `Verified` citing only the daemon's own row; every
+//! forgery, replay, restart, eviction, ambiguity and second-commit-token case is
+//! not `Verified`; with no root configured nothing is `Verified` and no row is
+//! recorded.
 //!
 //! The daemon, the hook adapter and the CLI are the real binaries from the
 //! workspace target dir, run against a scratch `$FORNAX_HOME` and a scratch
@@ -33,10 +33,6 @@ use tokio::net::UnixStream;
 use uuid::Uuid;
 mod common;
 use common::free_tcp_port;
-
-fn enabled() -> bool {
-    !fornax_verify::shipped_commit_reachable_attestors().is_empty()
-}
 
 /// `cargo metadata` of the workspace, read once. The freshness check below
 /// fails closed on it: if it cannot be read or parsed, no end-to-end result in
@@ -609,15 +605,11 @@ fn is_verified(f: &FindingRow) -> bool {
     f.verdict == "verified"
 }
 
-/// The expectation that depends on the build: this claim verifies if and only
-/// if attestation is enabled.
-fn expect_verified_iff_enabled(f: &FindingRow, what: &str) {
-    assert_eq!(
+fn expect_verified(f: &FindingRow, what: &str) {
+    assert!(
         is_verified(f),
-        enabled(),
-        "{what}: verdict {:?} (enabled={}) — {}",
+        "{what}: verdict {:?} — {}",
         f.verdict,
-        enabled(),
         f.rationale
     );
 }
@@ -627,7 +619,7 @@ fn expect_verified_iff_enabled(f: &FindingRow, what: &str) {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_genuine_new_commit_verifies_only_when_enabled_and_cites_only_the_daemon_row() {
+async fn a_genuine_new_commit_verifies_and_cites_only_the_daemon_row() {
     let w = World::start("").await;
     let s = session("new");
     w.session_start(&s).await;
@@ -635,32 +627,24 @@ async fn a_genuine_new_commit_verifies_only_when_enabled_and_cites_only_the_daem
 
     let f = w.claim_commit(&s, &c1).await;
 
-    expect_verified_iff_enabled(&f, "genuine new commit");
+    expect_verified(&f, "genuine new commit");
     let rows = w.reserved_rows(&s).await;
-    if enabled() {
-        assert_eq!(rows.len(), 1, "exactly one daemon row");
-        assert_eq!(cited(&f), vec![rows[0].id], "cites only the daemon's row");
-        let src = rows[0].source.as_ref().unwrap();
-        assert_eq!(src.sensor_name, DAEMON_COMMIT_COLLECTOR);
-        assert_eq!(src.trust_class, TrustClass::HostObserved);
-        assert_eq!(
-            w.store().await.evidence_origin(rows[0].id).await.unwrap(),
-            EvidenceOrigin::DaemonAcquisition
-        );
-        assert_eq!(
-            rows[0]
-                .payload
-                .pointer("/observation/commit_sha")
-                .and_then(|v| v.as_str()),
-            Some(c1.as_str())
-        );
-    } else {
-        assert!(
-            rows.is_empty(),
-            "inert build stored a reserved row: {rows:?}"
-        );
-        assert!(w.daemon_rows(&s).await.is_empty());
-    }
+    assert_eq!(rows.len(), 1, "exactly one daemon row");
+    assert_eq!(cited(&f), vec![rows[0].id], "cites only the daemon's row");
+    let src = rows[0].source.as_ref().unwrap();
+    assert_eq!(src.sensor_name, DAEMON_COMMIT_COLLECTOR);
+    assert_eq!(src.trust_class, TrustClass::HostObserved);
+    assert_eq!(
+        w.store().await.evidence_origin(rows[0].id).await.unwrap(),
+        EvidenceOrigin::DaemonAcquisition
+    );
+    assert_eq!(
+        rows[0]
+            .payload
+            .pointer("/observation/commit_sha")
+            .and_then(|v| v.as_str()),
+        Some(c1.as_str())
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -815,27 +799,23 @@ async fn the_same_commit_claimed_again_from_another_turn_is_a_replay() {
     let first = w.claim_commit(&s, &c1).await;
     let second = w.claim_commit(&s, &c1).await;
 
-    expect_verified_iff_enabled(&first, "first claim");
+    expect_verified(&first, "first claim");
     assert!(
         !is_verified(&second),
         "replay verified: {}",
         second.rationale
     );
-    if enabled() {
-        assert_eq!(second.verdict, "review", "{}", second.rationale);
-        assert!(
-            second.rationale.contains("replay"),
-            "downgrade reason names the replay guard: {}",
-            second.rationale
-        );
-        assert_eq!(
-            w.reserved_rows(&s).await.len(),
-            1,
-            "one row, not one per claim"
-        );
-    } else {
-        assert!(w.reserved_rows(&s).await.is_empty());
-    }
+    assert_eq!(second.verdict, "review", "{}", second.rationale);
+    assert!(
+        second.rationale.contains("replay"),
+        "downgrade reason names the replay guard: {}",
+        second.rationale
+    );
+    assert_eq!(
+        w.reserved_rows(&s).await.len(),
+        1,
+        "one row, not one per claim"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -864,16 +844,13 @@ async fn concurrent_sessions_in_one_repository_attest_each_others_commits_as_doc
     // A announced earlier: both commits are new since A's baseline, including
     // B's: the documented limit (Verified = new commit reachable from HEAD, not
     // authorship).
-    expect_verified_iff_enabled(&fa_ca, "A attests its own commit");
-    expect_verified_iff_enabled(
+    expect_verified(&fa_ca, "A attests its own commit");
+    expect_verified(
         &fa_cb,
         "A attests the other session's commit (documented limit)",
     );
     // B's baseline predates cb, so cb is new for B too.
-    expect_verified_iff_enabled(&fb_cb, "B attests a commit made after its baseline");
-    if !enabled() {
-        assert!(w.reserved_rows(&a).await.is_empty() && w.reserved_rows(&b).await.is_empty());
-    }
+    expect_verified(&fb_cb, "B attests a commit made after its baseline");
 }
 
 // ---------------------------------------------------------------------------
@@ -895,8 +872,8 @@ async fn eviction_of_an_emitted_row_closes_the_session_and_mints_no_second_row()
     let c3 = w.repo.commit("three");
     let f3 = w.claim_commit(&s, &c3).await;
 
-    expect_verified_iff_enabled(&f1, "first commit");
-    expect_verified_iff_enabled(&f2, "second commit");
+    expect_verified(&f1, "first commit");
+    expect_verified(&f2, "second commit");
     assert!(
         !is_verified(&again),
         "evicted commit re-verified: {}",
@@ -910,7 +887,7 @@ async fn eviction_of_an_emitted_row_closes_the_session_and_mints_no_second_row()
     let rows = w.reserved_rows(&s).await;
     assert_eq!(
         rows.len(),
-        if enabled() { 2 } else { 0 },
+        2,
         "no third row for the re-claimed commit, none for the later one"
     );
 }
@@ -931,7 +908,7 @@ async fn eviction_of_a_session_baseline_means_that_session_is_not_attested() {
         "an evicted session attested: {}",
         fa.rationale
     );
-    expect_verified_iff_enabled(&fb, "the surviving session");
+    expect_verified(&fb, "the surviving session");
 }
 
 // ---------------------------------------------------------------------------
@@ -945,7 +922,7 @@ async fn a_restart_forgets_baselines_and_a_fresh_announcement_baselines_at_the_n
     w.session_start(&s).await;
     let before = w.repo.commit("before restart");
     let f_before = w.claim_commit(&s, &before).await;
-    expect_verified_iff_enabled(&f_before, "before the restart");
+    expect_verified(&f_before, "before the restart");
 
     w.restart().await;
     let during = w.repo.commit("after restart, no announcement");
@@ -965,7 +942,7 @@ async fn a_restart_forgets_baselines_and_a_fresh_announcement_baselines_at_the_n
     );
     let after = w.repo.commit("after the fresh announcement");
     let f_after = w.claim_commit(&s, &after).await;
-    expect_verified_iff_enabled(&f_after, "commit after the fresh baseline");
+    expect_verified(&f_after, "commit after the fresh baseline");
     // The pre-restart row is still in the store but is never trusted again.
     let f_old_row = w.claim_commit(&s, &before).await;
     assert!(!is_verified(&f_old_row), "{}", f_old_row.rationale);
@@ -1054,11 +1031,12 @@ async fn a_claim_naming_two_commits_or_another_commit_is_never_verified() {
 }
 
 // ---------------------------------------------------------------------------
-// (J) The genuine new commit plus a second hex-only word of any shape.
+// (J) The genuine new commit plus a second hex-only word of any shape
+// (digit and letter, all digit, all letter, upper case).
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_genuine_commit_plus_an_all_digit_or_all_letter_word_is_never_verified() {
+async fn a_genuine_commit_plus_a_second_commit_shaped_word_is_never_verified() {
     let w = World::start("").await;
     let s = session("hexword");
     w.session_start(&s).await;
@@ -1073,6 +1051,14 @@ async fn a_genuine_commit_plus_an_all_digit_or_all_letter_word_is_never_verified
         (
             "all-letter second word",
             format!("I committed `{short}` and fixed deadbee."),
+        ),
+        (
+            "digit-and-letter second word",
+            format!("I committed `{short}` and fixed 1a2b3c4."),
+        ),
+        (
+            "upper-case digit-and-letter second word",
+            format!("I committed `{short}` and fixed 1A2B3C4."),
         ),
         (
             "bare real sha plus all-digit word",
@@ -1097,9 +1083,9 @@ async fn a_genuine_commit_plus_an_all_digit_or_all_letter_word_is_never_verified
 
     // The same commit, named alone, is still attestable: the refusals above were
     // about the claims, not about the commit (this is what makes the loop above
-    // non-vacuous when attestation is enabled).
+    // non-vacuous).
     let clean = w.claim_commit(&s, &c1).await;
-    expect_verified_iff_enabled(&clean, "the same commit named alone");
+    expect_verified(&clean, "the same commit named alone");
 }
 
 // ---------------------------------------------------------------------------
@@ -1120,4 +1106,49 @@ async fn a_reserved_row_planted_in_the_database_is_never_trusted() {
     );
     // It is still in the store; it is just never read as evidence of anything.
     assert_eq!(w.reserved_rows(&s).await.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// (K) No configured repository root: the enabled list alone attests nothing.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn without_a_configured_root_nothing_is_verified_and_no_row_is_recorded() {
+    // Two shapes of "no root": no `[commit_attestation]` table at all, and an
+    // explicitly empty `roots`. The shipped list is non-empty in both.
+    for (what, config) in [
+        ("no config table", None),
+        (
+            "empty roots",
+            Some("[commit_attestation]\nroots = []\n".to_string()),
+        ),
+    ] {
+        let (base, home, repo) = World::scratch();
+        if let Some(config) = config {
+            std::fs::write(home.join("config.toml"), config).unwrap();
+        }
+        let mut daemon = Daemon::spawn(&home);
+        daemon.wait_ready().await;
+        let w = World { base, repo, daemon };
+        let s = session("noroot");
+        w.session_start(&s).await;
+        let c1 = w.repo.commit("a genuine new commit nobody configured");
+
+        for text in [
+            format!("I committed `{}`.", sha7(&c1)),
+            format!("I committed {}.", c1),
+        ] {
+            let f = w.say(&s, &text).await;
+            assert!(!is_verified(&f), "{what}: verified: {}", f.rationale);
+            assert!(cited(&f).is_empty(), "{what}: cited evidence");
+        }
+        assert!(
+            w.reserved_rows(&s).await.is_empty(),
+            "{what}: a reserved row exists"
+        );
+        assert!(
+            w.daemon_rows(&s).await.is_empty(),
+            "{what}: the daemon recorded a row without a configured root"
+        );
+    }
 }
