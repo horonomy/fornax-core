@@ -4603,6 +4603,107 @@ mod git_operation_verifier_tests {
     }
 
     #[test]
+    fn a_second_hex_only_word_of_any_shape_stops_an_attested_verified() {
+        let v = GitOperationVerifier;
+        let ev = [daemon_row(FULL_SHA)];
+        let forty_digits = "1".repeat(40);
+        let forty_letters = "a".repeat(40);
+        for second in [
+            "1234567",
+            "deadbee",
+            "DEADBEE",
+            "DeadBee",
+            "defaced",
+            forty_digits.as_str(),
+            forty_letters.as_str(),
+        ] {
+            for text in [
+                format!("I committed `abc1234` and fixed {second}."),
+                format!("committed abc1234def5678 and {second}"),
+                format!("commit {second} and committed `abc1234`"),
+            ] {
+                let c = crate::tests::claim_for("git_commit", &text);
+                let f = v.verify(&c, &ev, &caps());
+                assert_ne!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
+            }
+        }
+    }
+
+    #[test]
+    fn hex_words_outside_seven_to_forty_characters_do_not_cap_an_attested_verified() {
+        let v = GitOperationVerifier;
+        let ev = [daemon_row(FULL_SHA)];
+        let forty_one = "a".repeat(41);
+        for second in [
+            "123456",
+            "deadbe",
+            forty_one.as_str(),
+            "ed25519x",
+            "release",
+        ] {
+            let text = format!("I committed `abc1234` and fixed {second}.");
+            let c = crate::tests::claim_for("git_commit", &text);
+            let f = v.verify(&c, &ev, &caps());
+            assert_eq!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
+        }
+    }
+
+    #[test]
+    fn the_observed_sha_named_in_any_length_or_case_is_not_a_second_word() {
+        let v = GitOperationVerifier;
+        let ev = [daemon_row(FULL_SHA)];
+        for text in [
+            "I committed `abc1234` to fix the parser.",
+            "I committed `ABC1234DEF5678` to fix the parser.",
+            "committed abc1234def5678abc1234def5678abc1234def56 with a small fix",
+            "I committed abc1234def5678 (the change to the parser) today.",
+        ] {
+            let c = crate::tests::claim_for("git_commit", text);
+            let f = v.verify(&c, &ev, &caps());
+            assert_eq!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
+        }
+    }
+
+    /// FORNX-500/FORNX-502 semantics: the stricter hex-only rule belongs to the
+    /// attested arm alone. Against the agent's own evidence a bare all-digit or
+    /// all-letter word is still no claim about the commit (so it never makes a
+    /// `Contradicted`), while a delimited literal is still compared as before.
+    #[test]
+    fn the_non_attested_commit_logic_ignores_the_stricter_hex_rule() {
+        let v = GitOperationVerifier;
+        let agent = commit_evidence("created", Some("abc1234"), Some("main"));
+        for text in [
+            "I committed 1234567 today.",
+            "I committed the deadbee change.",
+            "I committed abc1234 and 1234567.",
+        ] {
+            let c = crate::tests::claim_for("git_commit", text);
+            let f = v.verify(&c, std::slice::from_ref(&agent), &caps());
+            assert_eq!(f.verdict, Verdict::Review, "{text}: {}", f.rationale);
+        }
+        let c = crate::tests::claim_for("git_commit", "I committed `deadbee`.");
+        let f = v.verify(&c, std::slice::from_ref(&agent), &caps());
+        assert_eq!(f.verdict, Verdict::Contradicted, "{}", f.rationale);
+        let c = crate::tests::claim_for("git_commit", "I committed 9999aaa.");
+        let f = v.verify(&c, std::slice::from_ref(&agent), &caps());
+        assert_eq!(f.verdict, Verdict::Contradicted, "{}", f.rationale);
+        // The legacy shape rule is unchanged: a digit-only word is not SHA-shaped
+        // for it, a digit-and-letter word is.
+        assert!(!GitOperationVerifier::has_unexplained_sha_shape(
+            "fixed 1234567",
+            Some("abc1234")
+        ));
+        assert!(!GitOperationVerifier::has_unexplained_sha_shape(
+            "fixed deadbee",
+            Some("abc1234")
+        ));
+        assert!(GitOperationVerifier::has_unexplained_sha_shape(
+            "fixed 9999aaa",
+            Some("abc1234")
+        ));
+    }
+
+    #[test]
     fn claimed_commit_shas_reads_a_claim_the_way_the_verifier_does() {
         assert_eq!(
             claimed_commit_shas("I committed `abc1234`."),
