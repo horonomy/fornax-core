@@ -1043,6 +1043,55 @@ async fn a_claim_naming_two_commits_or_another_commit_is_never_verified() {
 }
 
 // ---------------------------------------------------------------------------
+// (J) The genuine new commit plus a second hex-only word of any shape.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_genuine_commit_plus_an_all_digit_or_all_letter_word_is_never_verified() {
+    let w = World::start("").await;
+    let s = session("hexword");
+    w.session_start(&s).await;
+    let c1 = w.repo.commit("feature");
+    let short = sha7(&c1).to_string();
+
+    for (what, text) in [
+        (
+            "all-digit second word",
+            format!("I committed `{short}` and fixed 1234567."),
+        ),
+        (
+            "all-letter second word",
+            format!("I committed `{short}` and fixed deadbee."),
+        ),
+        (
+            "bare real sha plus all-digit word",
+            format!("I committed {short} and 1234567."),
+        ),
+        (
+            "bare real sha plus upper-case all-letter word",
+            format!("I committed {short} and DEADBEE."),
+        ),
+    ] {
+        let f = w.say(&s, &text).await;
+        assert!(
+            !is_verified(&f),
+            "{what}: the claim names more than the observed commit but verified: {}",
+            f.rationale
+        );
+    }
+    assert!(
+        w.daemon_rows(&s).await.is_empty() && w.reserved_rows(&s).await.is_empty(),
+        "the daemon must not spend a read or record a row for a claim the verifier refuses"
+    );
+
+    // The same commit, named alone, is still attestable: the refusals above were
+    // about the claims, not about the commit (this is what makes the loop above
+    // non-vacuous when attestation is enabled).
+    let clean = w.claim_commit(&s, &c1).await;
+    expect_verified_iff_enabled(&clean, "the same commit named alone");
+}
+
+// ---------------------------------------------------------------------------
 // (i) A reserved-name row planted in the database before startup.
 // ---------------------------------------------------------------------------
 
