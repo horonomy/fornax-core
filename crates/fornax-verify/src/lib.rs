@@ -1165,6 +1165,24 @@ impl GitOperationVerifier {
             .any(|t| actual.is_none_or(|a| !Self::sha_matches(t, a)))
     }
 
+    /// True when the claim holds ANY hex-only word of 7-40 characters (case-insensitive)
+    /// that is not the observed commit, whether or not it mixes digits and letters.
+    /// This is the cap on an attested `Verified` (FORNX-501): the verified claim is
+    /// "the claim names exactly one commit-shaped token and it is the observed new
+    /// commit", so `1234567` or `deadbee` next to the real SHA must stop `Verified`.
+    ///
+    /// Deliberately stricter than [`Self::has_unexplained_sha_shape`], which keeps
+    /// the digit-and-letter rule the non-attested `Contradicted`/`Review` logic
+    /// (FORNX-500/FORNX-502) is built on. The price is that an ordinary all-letter
+    /// word ("defaced", "effaced") or a bare 7+ digit number in an otherwise
+    /// truthful claim now yields `Review` instead of `Verified`. That is a false
+    /// `Review`, never a false `Verified`: failing closed is the intended direction.
+    fn names_unexplained_hex_word(text: &str, actual: Option<&str>) -> bool {
+        text.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| Self::looks_sha_shaped(t))
+            .any(|t| actual.is_none_or(|a| !Self::sha_matches(t, a)))
+    }
+
     /// Every SHA the claim names: the delimited literal when there is one (the
     /// pre-FORNX-500 behaviour, unchanged), otherwise the bare tokens.
     fn claimed_shas(text: &str) -> Vec<String> {
@@ -1202,7 +1220,8 @@ impl GitOperationVerifier {
     /// `None` (fall through to the agent-evidence rules, which can only lower the
     /// outcome) unless every condition holds: exactly one SHA named, a row from a
     /// collector in [`commit_reachable_attestors`] with an independent trust class
-    /// whose commit matches it, and no other SHA-shaped word in the claim.
+    /// whose commit matches it, and no other hex-only word of 7-40 characters in the
+    /// claim ([`Self::names_unexplained_hex_word`]).
     fn verify_attested_commit(
         &self,
         claim: &Claim,
@@ -1221,7 +1240,7 @@ impl GitOperationVerifier {
                 && Self::observed_commit_sha(e).is_some_and(|sha| Self::sha_matches(claimed, sha))
         })?;
         let observed = Self::observed_commit_sha(row)?;
-        if Self::has_unexplained_sha_shape(&claim.text, Some(observed)) {
+        if Self::names_unexplained_hex_word(&claim.text, Some(observed)) {
             return None;
         }
         let repo_root = row
