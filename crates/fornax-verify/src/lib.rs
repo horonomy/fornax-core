@@ -1760,9 +1760,10 @@ pub fn attestable_commit_sha(text: &str) -> Option<String> {
     }
     let sha = shas.pop()?;
     // `claimed_commit_shas` returns only the first delimited literal, so a claim
-    // naming a second commit (or any other SHA-shaped word) must be refused here,
-    // exactly as the attested arm refuses it.
-    if GitOperationVerifier::has_unexplained_sha_shape(text, Some(&sha)) {
+    // naming a second commit (or any other hex-only word of 7-40 characters,
+    // all digits or all letters included) must be refused here, exactly as the
+    // attested arm refuses it.
+    if GitOperationVerifier::names_unexplained_hex_word(text, Some(&sha)) {
         return None;
     }
     Some(sha)
