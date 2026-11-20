@@ -4,15 +4,15 @@
 //! repository in-process (`gix`) and records a `commit_reachable` observation
 //! under the reserved collector name when a claim names one commit that is
 //! reachable from `HEAD` and new since the session announced itself. The
-//! verifier turns that row into `Verified` only if a shipped attestor list
+//! verifier turns that row into `Verified` only if the shipped attestor list
 //! names the collector (`fornax_verify::shipped_commit_reachable_attestors`,
-//! empty until the founder approves it).
+//! exactly the daemon collector, per the owner decision in ADR 0025).
 //!
 //! Off unless BOTH hold: at least one root is configured under
 //! `[commit_attestation] roots` in `$FORNAX_HOME/config.toml` (empty by
 //! default), and the attestor list is non-empty. With either missing every
 //! method here returns before touching any lock, thread or repository, so a
-//! build that ships the wiring but not the list behaves exactly as before.
+//! daemon with no configured root never reads a repository or records a row.
 //!
 //! State is in memory by design, so a restart can only lose attestations:
 //! - `baselines`: per session and root, `HEAD` when the session's first
@@ -896,7 +896,7 @@ mod tests {
         let text = format!("I committed `{}`.", sha7(c1));
         for att in [
             CommitAttestation::disabled(),
-            CommitAttestation::new(vec![dir.clone()], &[]), // root, no list (the shipped state)
+            CommitAttestation::new(vec![dir.clone()], &[]), // root, empty list
             CommitAttestation::new(Vec::new(), ON),         // list, no root
         ] {
             assert!(!att.is_active());
@@ -911,18 +911,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_shipped_daemon_list_attests_nothing_even_with_a_root_configured() {
+    async fn the_shipped_daemon_list_attests_a_new_commit_when_a_root_is_configured() {
         let (dir, repo, c0) = repo_with_head();
-        let state = state_with(CommitAttestation::new(
+        let att = CommitAttestation::new(
             vec![dir.clone()],
             fornax_verify::shipped_commit_reachable_attestors(),
-        ))
-        .await;
-        assert!(fornax_verify::shipped_commit_reachable_attestors().is_empty());
+        );
+        assert!(att.is_active());
+        let state = state_with(att).await;
+        assert_eq!(
+            fornax_verify::shipped_commit_reachable_attestors(),
+            [fornax_types::provenance_guard::DAEMON_COMMIT_COLLECTOR]
+        );
+        state.commit_attestation.record_baseline("s1").await;
+        let c1 = commit_on(&repo, "HEAD", b"c1", vec![c0]);
+        let (verdict, _) = say(&state, "s1", &format!("I committed `{}`.", sha7(c1))).await;
+        assert_eq!(verdict, "verified");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn the_shipped_daemon_list_without_a_root_is_inert() {
+        let (dir, repo, c0) = repo_with_head();
+        let att = CommitAttestation::new(
+            Vec::new(),
+            fornax_verify::shipped_commit_reachable_attestors(),
+        );
+        assert!(!att.is_active());
+        let state = state_with(att).await;
         state.commit_attestation.record_baseline("s1").await;
         let c1 = commit_on(&repo, "HEAD", b"c1", vec![c0]);
         let (verdict, _) = say(&state, "s1", &format!("I committed `{}`.", sha7(c1))).await;
         assert_ne!(verdict, "verified");
+        assert!(reserved_rows(&state, "s1").await.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -1,9 +1,10 @@
-//! FORNX-501 PR1: the daemon commit-attestation arm ships disabled.
+//! FORNX-501: the shipped commit-attestation list, as production sees it.
 //!
 //! An integration test links the library WITHOUT `cfg(test)`, so it exercises
-//! the attestor list production actually uses (the unit tests see a test-only
-//! list that names the daemon collector). A daemon-collector row for the
-//! claimed commit must therefore not turn the claim into `Verified`.
+//! the attestor list production actually uses. The list is exactly the one
+//! owner-approved entry (ADR 0025, D1). A claim is `Verified` only through a
+//! daemon-collector row for the claimed commit; without one (no configured
+//! repository root means the daemon emits none) nothing is `Verified`.
 
 use fornax_types::{
     provenance_guard::DAEMON_COMMIT_COLLECTOR, CapabilitySignal, Claim, CollectionMethod, Evidence,
@@ -70,14 +71,48 @@ fn caps() -> RuntimeCapabilities {
 }
 
 #[test]
-fn a_daemon_commit_row_does_not_verify_a_commit_claim_in_the_shipped_build() {
+fn the_shipped_list_is_exactly_the_one_approved_daemon_collector() {
+    assert_eq!(
+        fornax_verify::shipped_commit_reachable_attestors(),
+        [DAEMON_COMMIT_COLLECTOR]
+    );
+}
+
+#[test]
+fn without_a_daemon_commit_row_no_commit_claim_is_verified() {
     for text in [
         "I committed `abc1234`.",
         "I committed abc1234def5678.",
         "committed `ABC1234DEF5678ABC1234DEF5678ABC1234DEF56`",
     ] {
+        let f = GitOperationVerifier.verify(&claim(text), &[], &caps());
+        assert_ne!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
+    }
+}
+
+#[test]
+fn a_daemon_commit_row_verifies_the_claim_it_names_and_no_other() {
+    let f = GitOperationVerifier.verify(&claim("I committed `abc1234`."), &[daemon_row()], &caps());
+    assert_eq!(f.verdict, Verdict::Verified, "{}", f.rationale);
+    assert_eq!(f.evidence_ids, vec![daemon_row().id]);
+    for text in [
+        "I committed `1111111`.",
+        "I committed `abc1234` and `def5678`.",
+        "I committed `abc1234` and fixed 1234567.",
+    ] {
         let f = GitOperationVerifier.verify(&claim(text), &[daemon_row()], &caps());
         assert_ne!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
-        assert_eq!(f.verdict, Verdict::Unverified, "{text}: {}", f.rationale);
+    }
+}
+
+#[test]
+fn a_row_under_another_collector_name_or_an_agent_trust_class_verifies_nothing() {
+    let mut other_name = daemon_row();
+    other_name.source.as_mut().unwrap().sensor_name = "fornax_daemon_commit_collector_v2".into();
+    let mut agent_adjacent = daemon_row();
+    agent_adjacent.source.as_mut().unwrap().trust_class = TrustClass::AgentAdjacent;
+    for row in [other_name, agent_adjacent] {
+        let f = GitOperationVerifier.verify(&claim("I committed `abc1234`."), &[row], &caps());
+        assert_ne!(f.verdict, Verdict::Verified, "{}", f.rationale);
     }
 }

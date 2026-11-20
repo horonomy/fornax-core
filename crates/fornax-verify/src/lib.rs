@@ -1532,7 +1532,7 @@ impl Verifier for GitOperationVerifier {
 impl GitOperationVerifier {
     /// [`Verifier::verify`] with the collector list that may attest a
     /// `commit_reachable` row passed in. `verify` supplies this crate's own list
-    /// (empty in a shipped build); the daemon passes
+    /// (the shipped one); the daemon passes
     /// [`shipped_commit_reachable_attestors`], and tests pass a list naming the
     /// reserved collector to exercise the attested arm end to end. Nothing here
     /// has side effects, so a caller choosing another list only changes its own
@@ -1705,16 +1705,19 @@ fn is_vcs_operation_attested(e: &Evidence) -> bool {
 }
 
 /// Collectors a shipped build accepts for a `commit_reachable` observation
-/// (FORNX-501). Empty until the daemon wiring and ADR 0025's amendment ship
-/// together: with it empty no row can attest a commit, so this crate's
-/// behaviour is unchanged. The tripwire test
-/// `shipped_commit_reachable_attestor_list_is_empty_until_the_collector_ships`
-/// fails the moment this list gains a name, forcing that change to say so.
-const SHIPPED_COMMIT_REACHABLE_ATTESTORS: &[&str] = &[];
+/// (FORNX-501). Exactly one: the daemon's own collector, enabled by the owner
+/// decision recorded in ADR 0025 (D1/D2). A row under that name attests a
+/// commit only when the daemon emitted it from an operator-configured
+/// repository root; with no root configured the daemon never reads a repository
+/// and never records such a row, so nothing is Verified. The tripwire test
+/// `shipped_commit_reachable_attestor_list_is_exactly_the_approved_daemon_collector`
+/// fails if this list gains or loses a name, forcing that change to say so.
+const SHIPPED_COMMIT_REACHABLE_ATTESTORS: &[&str] =
+    &[fornax_types::provenance_guard::DAEMON_COMMIT_COLLECTOR];
 
-/// Under `cfg(test)` the real reserved daemon name is listed so the attested arm
-/// is exercised against the same identity the daemon will use; that proves the
-/// gate's logic only, not that production attestation exists.
+/// Under `cfg(test)` the list is spelled out independently of the shipped
+/// constant, so the attested arm is exercised against the daemon's reserved
+/// identity even if the shipped list were ever changed.
 fn commit_reachable_attestors() -> &'static [&'static str] {
     #[cfg(test)]
     {
@@ -4813,12 +4816,19 @@ mod git_operation_verifier_tests {
         assert!(claimed_commit_shas("I committed the change.").is_empty());
     }
 
-    /// Tripwire: the shipped list stays empty until the daemon collector, the
-    /// ADR 0025 amendment and the founder's decision ship together. Whoever adds
-    /// a name must change this test, which is the point.
+    /// Tripwire: the shipped list is exactly the one owner-approved entry (ADR
+    /// 0025, D1). Whoever adds or removes a name must change this test, which is
+    /// the point.
     #[test]
-    fn shipped_commit_reachable_attestor_list_is_empty_until_the_collector_ships() {
-        assert!(SHIPPED_COMMIT_REACHABLE_ATTESTORS.is_empty());
+    fn shipped_commit_reachable_attestor_list_is_exactly_the_approved_daemon_collector() {
+        assert_eq!(
+            SHIPPED_COMMIT_REACHABLE_ATTESTORS,
+            [DAEMON_COMMIT_COLLECTOR]
+        );
+        assert_eq!(
+            shipped_commit_reachable_attestors(),
+            [DAEMON_COMMIT_COLLECTOR]
+        );
     }
 
     #[test]
@@ -4834,19 +4844,27 @@ mod git_operation_verifier_tests {
         );
         assert_eq!(on.verdict, Verdict::Verified, "{}", on.rationale);
         assert_eq!(on.evidence_ids, vec![row.id]);
-        for off in [shipped_commit_reachable_attestors(), &[][..]] {
-            let f = v.verify_with_commit_attestors(&c, std::slice::from_ref(&row), &caps(), off);
-            assert_eq!(f.verdict, Verdict::Unverified, "{}", f.rationale);
-        }
+        let off = v.verify_with_commit_attestors(&c, std::slice::from_ref(&row), &caps(), &[]);
+        assert_eq!(off.verdict, Verdict::Unverified, "{}", off.rationale);
+        let shipped = v.verify_with_commit_attestors(
+            &c,
+            std::slice::from_ref(&row),
+            &caps(),
+            shipped_commit_reachable_attestors(),
+        );
+        assert_eq!(shipped.verdict, Verdict::Verified, "{}", shipped.rationale);
     }
 
-    /// No shipped effect: judged against the list that actually ships (not the
-    /// cfg(test) one), a well-formed daemon row attests nothing, so PR1 cannot
-    /// change any production verdict.
+    /// Judged against the list that actually ships (not the cfg(test) one), a
+    /// well-formed daemon row is attested, and a row under any other name is not.
     #[test]
-    fn a_daemon_row_attests_nothing_against_the_shipped_list() {
+    fn a_daemon_row_attests_against_the_shipped_list() {
         let row = daemon_row(FULL_SHA);
-        assert!(!is_attested_by(&row, SHIPPED_COMMIT_REACHABLE_ATTESTORS));
+        assert!(is_attested_by(&row, SHIPPED_COMMIT_REACHABLE_ATTESTORS));
+        assert!(!is_attested_by(
+            &row,
+            &["fornax_daemon_commit_collector_v2"]
+        ));
         assert!(is_attested_by(&row, commit_reachable_attestors()));
     }
 

@@ -2041,8 +2041,8 @@ async fn run_verifiers_and_persist_findings(
 }
 
 /// FORNX-501: [`GitOperationVerifier`] with the commit attestor list supplied by
-/// the daemon (`fornax_verify::shipped_commit_reachable_attestors`, empty until
-/// the founder approves it) instead of the library default.
+/// the daemon (`fornax_verify::shipped_commit_reachable_attestors`, the daemon
+/// collector approved in ADR 0025) instead of the library default.
 struct AttestedGitVerifier {
     commit_attestors: &'static [&'static str],
 }
