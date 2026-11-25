@@ -24,6 +24,12 @@ daemon, verifiers, adapters, and CLI (see Quick Start below); the prior
 bootstrap implementation this was replayed from is preserved in full at tag
 `archive-v0.0.1-bootstrap` / branch `archive/pre-pr-governance-20260828`.
 
+Versions: the `Cargo.toml` version on `main` is 0.0.9, which is in development
+and has no tag. The latest stable release is v0.0.7; v0.0.8 is a GitHub
+pre-release (Developer Preview). GitHub releases attach a checksum file only,
+not prebuilt binaries, so you build from source. This README describes `main`,
+so text that names v0.0.9 describes work that is not released yet.
+
 Jira: FORNX-20 (epic), FORNX-52 (this migration).
 
 ## Quick Start
@@ -193,9 +199,9 @@ surfaced (fixed).
 Everything above reads/writes under `$FORNAX_HOME` (default `~/.fornax`): an
 on-disk SQLite database, a Unix domain socket, and a localhost-only HTTP API.
 Nothing leaves your machine unless you explicitly turn on cloud sync
-(`FORNAX_CLOUD_SYNC_ENABLED`, see below) — there is no telemetry and no
-hosted Beta/production service to opt out of, because none exists at this
-version. `$FORNAX_HOME`'s on-disk schema is not yet guaranteed stable across
+(`FORNAX_CLOUD_SYNC_ENABLED`, see below) — there is no telemetry. A hosted Beta
+dashboard exists at `fornax.horo.run`; it is opt-in and off by default, and its
+data API rejects any request that carries no credential. `$FORNAX_HOME`'s on-disk schema is not yet guaranteed stable across
 releases.
 
 Claude Code and Codex CLI support is not symmetric: Codex's hook surface is
