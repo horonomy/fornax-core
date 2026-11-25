@@ -200,9 +200,10 @@ Everything above reads/writes under `$FORNAX_HOME` (default `~/.fornax`): an
 on-disk SQLite database, a Unix domain socket, and a localhost-only HTTP API.
 Nothing leaves your machine unless you explicitly turn on cloud sync
 (`FORNAX_CLOUD_SYNC_ENABLED`, see below) — there is no telemetry. A hosted Beta
-dashboard exists at `fornax.horo.run`; it is opt-in and off by default, and its
-data API rejects any request that carries no credential. `$FORNAX_HOME`'s on-disk schema is not yet guaranteed stable across
-releases.
+dashboard exists at `fornax.horo.run`; uploading to it is opt-in (cloud sync is
+off by default), and its findings, devices and sessions endpoints reject a
+request that carries no credential. `$FORNAX_HOME`'s on-disk schema is not yet
+guaranteed stable across releases.
 
 Claude Code and Codex CLI support is not symmetric: Codex's hook surface is
 opt-in and can be admin-disabled, so its adapter relies primarily on tailing
