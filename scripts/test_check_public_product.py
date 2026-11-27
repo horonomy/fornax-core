@@ -9,7 +9,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_public_product as c
 
-TAGS = ["v0.0.7", "v0.0.8"]
+CURRENT = json.loads((c.ROOT / "public-product.json").read_text())["latest_published_tag"]
+TAGS = ["v0.0.1", CURRENT]
 
 
 def fixture(test: unittest.TestCase) -> Path:
@@ -43,8 +44,8 @@ class PublicProduct(unittest.TestCase):
 
     def test_stale_tag_is_caught(self):
         tmp = fixture(self)
-        edit(tmp, latest_published_tag="v0.0.7")
-        self.assertTrue(any(p.startswith("latest_published_tag 'v0.0.7' differs") for p in c.check(tmp, TAGS)))
+        edit(tmp, latest_published_tag="v0.0.1")
+        self.assertTrue(any(p.startswith("latest_published_tag 'v0.0.1' differs") for p in c.check(tmp, TAGS)))
 
     def test_wrong_name_is_caught(self):
         tmp = fixture(self)
