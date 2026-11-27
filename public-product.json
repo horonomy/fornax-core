@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "fornax",
+  "name": "Fornax",
+  "public": true,
+  "maturity": "experimental",
+  "canonical_url": "https://fornax.horonom.com",
+  "docs_url": "https://docs.fornax.horonom.com",
+  "github_url": null,
+  "latest_published_tag": "v0.0.8"
+}
