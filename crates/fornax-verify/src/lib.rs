@@ -1141,19 +1141,21 @@ impl GitOperationVerifier {
         out
     }
 
-    /// True when the claim holds a SHA-shaped word (7-40 hex characters with a digit
-    /// and an `a`-`f` letter) that is NOT the observed commit. The cue-gated scan
-    /// above ignores such words so they cannot make a false Contradicted, but they
-    /// may still be a SHA the cue rules missed, so an attested `Verified` must not
-    /// rest on a claim that also names one: it is capped at `Review` (fail closed).
+    /// True when the claim holds ANY hex-only word of 7-40 characters
+    /// (case-insensitive) that is NOT the observed commit, whether or not it mixes
+    /// digits and letters. The cue-gated scan above ignores such words so they cannot
+    /// make a false Contradicted, but they may still be a SHA the cue rules missed
+    /// (an all-digit or all-letter SHA such as `1234567` or `deadbee` is a valid
+    /// one), so an attested `Verified` must not rest on a claim that also names one:
+    /// it is capped at `Review` (fail closed).
+    ///
+    /// This is deliberately wider than the digit-and-letter rule the Contradicted
+    /// scan uses. The price is that an ordinary all-letter word ("defaced") or a bare
+    /// 7+ digit number in an otherwise truthful attested claim yields `Review`
+    /// instead of `Verified`: a false `Review`, never a false `Verified`.
     fn has_unexplained_sha_shape(text: &str, actual: Option<&str>) -> bool {
         text.split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|t| {
-                Self::looks_sha_shaped(t)
-                    && t.chars().any(|c| c.is_ascii_digit())
-                    && t.chars()
-                        .any(|c| matches!(c.to_ascii_lowercase(), 'a'..='f'))
-            })
+            .filter(|t| Self::looks_sha_shaped(t))
             .any(|t| actual.is_none_or(|a| !Self::sha_matches(t, a)))
     }
 
@@ -4761,6 +4763,30 @@ mod git_operation_verifier_tests {
         let c = crate::tests::claim_for("git_commit", "Commit: def5678 done.");
         assert_eq!(v.verify(&c, &ev, &caps()).verdict, Verdict::Contradicted);
         let c = crate::tests::claim_for("git_commit", "Commit: abc1234 done.");
+        assert_eq!(v.verify(&c, &ev, &caps()).verdict, Verdict::Verified);
+    }
+
+    /// Regression (independent review of FORNX-500): the Verified cap must also catch
+    /// a second SHA that is all digits or all letters, which the cue-gated scan skips
+    /// on purpose. Against attested evidence for `abc1234`, none of these may reach
+    /// `Verified`; a claim that names only the observed commit still does.
+    #[test]
+    fn attested_verified_is_capped_by_all_digit_or_all_letter_second_sha() {
+        let v = GitOperationVerifier;
+        let ev = [attested(commit_evidence("created", Some("abc1234"), None))];
+        for text in [
+            "I committed deadbee.",
+            "I committed 1234567.",
+            "I committed abc1234 on top of 1234567.",
+            "I committed abc1234 after deadbee.",
+            "Committed abc1234, ref DEADBEEF.",
+            "I committed `abc1234` after 1234567.",
+        ] {
+            let c = crate::tests::claim_for("git_commit", text);
+            let f = v.verify(&c, &ev, &caps());
+            assert_ne!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
+        }
+        let c = crate::tests::claim_for("git_commit", "I committed abc1234 and pushed.");
         assert_eq!(v.verify(&c, &ev, &caps()).verdict, Verdict::Verified);
     }
 
