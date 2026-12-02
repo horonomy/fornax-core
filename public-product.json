@@ -6,6 +6,6 @@
   "maturity": "experimental",
   "canonical_url": "https://fornax.horonom.com",
   "docs_url": "https://docs.fornax.horonom.com",
-  "github_url": null,
+  "github_url": "https://github.com/horonomy/fornax-core",
   "latest_published_tag": "v0.0.8"
 }
