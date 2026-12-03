@@ -4741,6 +4741,15 @@ mod git_operation_verifier_tests {
             "committed and tagged as 1fade2b",
             "I committed \"bump hash 1a2b3c4 in lockfile\".",
             "I committed the \u{e9}change 3fa85f64 \u{1f680} done.",
+            // FORNX-502: another commit or a non-commit object named after a cue word.
+            "I committed the fix for the bug introduced in commit def5678.",
+            "I committed a fix for commit def5678.",
+            "Fixes commit def5678.",
+            "after commit def5678",
+            "regression from commit def5678",
+            "Committed. The file hash is 5c1ea42.",
+            "the sha 3fa85f64a5 of the artifact",
+            "I committed abc1234def and 0e2fbd4.",
         ] {
             let c = crate::tests::claim_for("git_commit", text);
             let f = v.verify(&c, &ev, &caps());
@@ -4841,7 +4850,7 @@ mod git_operation_verifier_tests {
         ] {
             let c = crate::tests::claim_for("git_commit", text);
             let f = v.verify(&c, &ev, &caps());
-            assert_ne!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
+            assert_eq!(f.verdict, Verdict::Review, "{text}: {}", f.rationale);
         }
         let c = crate::tests::claim_for("git_commit", "I committed abc1234 and pushed.");
         assert_eq!(v.verify(&c, &ev, &caps()).verdict, Verdict::Verified);
