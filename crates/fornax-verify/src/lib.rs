@@ -1076,6 +1076,66 @@ impl GitOperationVerifier {
         }
     }
 
+    /// Words that present the token after them as THE commit's SHA.
+    const COMMIT_CUES: [&'static str; 5] = ["commit", "committed", "sha", "hash", "created"];
+
+    /// True for a word of 7-40 hex characters holding BOTH a digit and an `a`-`f`
+    /// letter: the only shape the bare scan ever reads as a SHA.
+    fn is_mixed_hex_sha(word: &str) -> bool {
+        Self::looks_sha_shaped(word)
+            && word.chars().any(|c| c.is_ascii_digit())
+            && word
+                .chars()
+                .any(|c| matches!(c.to_ascii_lowercase(), 'a'..='f'))
+    }
+
+    /// FORNX-502: a bare SHA may turn a claim into `Contradicted` only when the
+    /// claim reads as a plain statement about THIS commit. The cue scan cannot tell
+    /// "I committed abc1234" from "I committed the fix for commit def5678" or "the
+    /// file hash is 5c1ea42", so anything more complex stays `Review` (fail closed).
+    /// A plain claim has exactly one SHA-shaped word, at most one run of cue words
+    /// ("commit hash", "created commit"), and before that run (or the SHA) only
+    /// short filler words ("I", "the", "just", "done"). A claim that fails the test
+    /// loses a possible `Contradicted`, never gains a stronger verdict.
+    fn is_plain_sha_claim(text: &str) -> bool {
+        const PLAIN_CLAIM_LEAD_WORDS: [&str; 26] = [
+            "i", "we", "ive", "have", "just", "now", "then", "also", "finally", "successfully",
+            "the", "a", "an", "my", "our", "new", "this", "that", "latest", "final", "git",
+            "done", "ok", "okay", "yes", "and",
+        ];
+        let words: Vec<String> = text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        // Words that tie the token to some other commit or to a non-commit object.
+        const OTHER_OBJECT_WORDS: [&str; 24] = [
+            "of", "for", "from", "after", "before", "since", "fix", "fixes", "fixed",
+            "introduced", "regression", "file", "artifact", "build", "image", "checksum",
+            "lockfile", "key", "id", "digest", "tag", "release", "blob", "object",
+        ];
+        if words.iter().filter(|w| Self::is_mixed_hex_sha(w)).count() != 1
+            || words
+                .iter()
+                .any(|w| OTHER_OBJECT_WORDS.contains(&w.as_str()))
+        {
+            return false;
+        }
+        let is_cue = |w: &String| Self::COMMIT_CUES.contains(&w.as_str());
+        let cue_runs = words
+            .iter()
+            .enumerate()
+            .filter(|&(i, w)| is_cue(w) && (i == 0 || !is_cue(&words[i - 1])))
+            .count();
+        if cue_runs > 1 {
+            return false;
+        }
+        words
+            .iter()
+            .take_while(|w| !is_cue(w) && !Self::is_mixed_hex_sha(w))
+            .all(|w| PLAIN_CLAIM_LEAD_WORDS.contains(&w.as_str()))
+    }
+
     /// SHA-shaped tokens the claim presents AS the commit's SHA without a backtick
     /// or double-quote delimiter (FORNX-500): 7-40 hex characters containing BOTH a
     /// digit and an `a`-`f` letter (so "defaced" and "1234567" are never read as a
@@ -1087,9 +1147,9 @@ impl GitOperationVerifier {
     /// quotes (a quoted commit message) is never scanned, and a claim that talks
     /// about OTHER commits (revert, cherry-pick, parent, rebase, merge, "on top
     /// of", "based on") yields no bare tokens at all: a SHA named in passing there
-    /// must not turn a truthful claim into `Contradicted`.
+    /// must not turn a truthful claim into `Contradicted`. So does any claim that is
+    /// not a plain statement about this commit ([`Self::is_plain_sha_claim`]).
     fn bare_sha_tokens(text: &str) -> Vec<String> {
-        const CUES: [&str; 5] = ["commit", "committed", "sha", "hash", "created"];
         const OTHER_COMMIT_CONTEXT: [&str; 7] = [
             "revert",
             "cherry",
@@ -1100,7 +1160,8 @@ impl GitOperationVerifier {
             "based on",
         ];
         let lower = text.to_lowercase();
-        if OTHER_COMMIT_CONTEXT.iter().any(|w| lower.contains(w)) {
+        if OTHER_COMMIT_CONTEXT.iter().any(|w| lower.contains(w)) || !Self::is_plain_sha_claim(text)
+        {
             return Vec::new();
         }
         let is_word = |c: char| c.is_ascii_alphanumeric();
@@ -1123,15 +1184,11 @@ impl GitOperationVerifier {
             let cued = before
                 .chars()
                 .all(|c| c.is_whitespace() || ":=(#[-".contains(c))
-                && (CUES.contains(&prev_word.as_str())
+                && (Self::COMMIT_CUES.contains(&prev_word.as_str())
                     // "commit hash is X", "committed as X": a copula counts only after a cue.
                     || (["is", "was", "as"].contains(&prev_word.as_str())
-                        && CUES.contains(&prev2_word.as_str())));
-            let shaped = Self::looks_sha_shaped(token)
-                && token.chars().any(|c| c.is_ascii_digit())
-                && token
-                    .chars()
-                    .any(|c| matches!(c.to_ascii_lowercase(), 'a'..='f'));
+                        && Self::COMMIT_CUES.contains(&prev2_word.as_str())));
+            let shaped = Self::is_mixed_hex_sha(token);
             if shaped && !in_double_quotes && (single_quoted || cued) {
                 out.push(token.to_lowercase());
             }
