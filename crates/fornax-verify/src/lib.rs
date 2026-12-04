@@ -1099,9 +1099,32 @@ impl GitOperationVerifier {
     /// loses a possible `Contradicted`, never gains a stronger verdict.
     fn is_plain_sha_claim(text: &str) -> bool {
         const PLAIN_CLAIM_LEAD_WORDS: [&str; 26] = [
-            "i", "we", "ive", "have", "just", "now", "then", "also", "finally", "successfully",
-            "the", "a", "an", "my", "our", "new", "this", "that", "latest", "final", "git",
-            "done", "ok", "okay", "yes", "and",
+            "i",
+            "we",
+            "ive",
+            "have",
+            "just",
+            "now",
+            "then",
+            "also",
+            "finally",
+            "successfully",
+            "the",
+            "a",
+            "an",
+            "my",
+            "our",
+            "new",
+            "this",
+            "that",
+            "latest",
+            "final",
+            "git",
+            "done",
+            "ok",
+            "okay",
+            "yes",
+            "and",
         ];
         let words: Vec<String> = text
             .split(|c: char| !c.is_ascii_alphanumeric())
@@ -1110,9 +1133,30 @@ impl GitOperationVerifier {
             .collect();
         // Words that tie the token to some other commit or to a non-commit object.
         const OTHER_OBJECT_WORDS: [&str; 24] = [
-            "of", "for", "from", "after", "before", "since", "fix", "fixes", "fixed",
-            "introduced", "regression", "file", "artifact", "build", "image", "checksum",
-            "lockfile", "key", "id", "digest", "tag", "release", "blob", "object",
+            "of",
+            "for",
+            "from",
+            "after",
+            "before",
+            "since",
+            "fix",
+            "fixes",
+            "fixed",
+            "introduced",
+            "regression",
+            "file",
+            "artifact",
+            "build",
+            "image",
+            "checksum",
+            "lockfile",
+            "key",
+            "id",
+            "digest",
+            "tag",
+            "release",
+            "blob",
+            "object",
         ];
         if words.iter().filter(|w| Self::is_mixed_hex_sha(w)).count() != 1
             || words
