@@ -4819,6 +4819,28 @@ mod git_operation_verifier_tests {
         assert!(claimed_commit_shas("I committed the change.").is_empty());
     }
 
+    /// FORNX-502 keeps the plain-claim requirement on the comparison that can make a
+    /// `Contradicted`, but attestation reads the claim without it: a truthful
+    /// "committed <sha> with a small fix" names exactly one commit and the daemon
+    /// can still attest it, while the same text never reaches a Contradicted.
+    #[test]
+    fn attestation_reads_a_claim_the_plain_claim_rule_does_not_compare() {
+        for text in [
+            "committed abc1234def5678 with a small fix",
+            "I committed a fix for commit abc1234def5678.",
+        ] {
+            assert_eq!(
+                claimed_commit_shas(text),
+                vec!["abc1234def5678".to_string()],
+                "{text}"
+            );
+            assert!(
+                GitOperationVerifier::claimed_shas(text).is_empty(),
+                "{text}"
+            );
+        }
+    }
+
     /// Tripwire: the shipped list stays empty until the daemon collector, the
     /// ADR 0025 amendment and the founder's decision ship together. Whoever adds
     /// a name must change this test, which is the point.
