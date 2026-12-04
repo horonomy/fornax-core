@@ -1211,8 +1211,10 @@ impl GitOperationVerifier {
     /// of", "based on") yields no bare tokens at all: a SHA named in passing there
     /// must not turn a truthful claim into `Contradicted`. So does any claim that is
     /// not a plain statement about this commit ([`Self::is_plain_sha_claim`]).
-    fn bare_sha_tokens(text: &str) -> Vec<String> {
-        if Self::names_other_commit(text) || !Self::is_plain_sha_claim(text) {
+    fn bare_sha_tokens(text: &str, require_plain_claim: bool) -> Vec<String> {
+        if Self::names_other_commit(text)
+            || (require_plain_claim && !Self::is_plain_sha_claim(text))
+        {
             return Vec::new();
         }
         let is_word = |c: char| c.is_ascii_alphanumeric();
@@ -1267,12 +1269,27 @@ impl GitOperationVerifier {
             .any(|t| actual.is_none_or(|a| !Self::sha_matches(t, a)))
     }
 
-    /// Every SHA the claim names: the delimited literal when there is one (the
-    /// pre-FORNX-500 behaviour, unchanged), otherwise the bare tokens.
+    /// Every SHA the claim names, for the COMPARISON that can turn a claim into
+    /// `Contradicted`: the delimited literal when there is one (the pre-FORNX-500
+    /// behaviour, unchanged), otherwise the bare tokens of a plain claim only
+    /// ([`Self::is_plain_sha_claim`], FORNX-502).
     fn claimed_shas(text: &str) -> Vec<String> {
         match Self::extract_sha_literal(text) {
             Some(delimited) => vec![delimited],
-            None => Self::bare_sha_tokens(text),
+            None => Self::bare_sha_tokens(text, true),
+        }
+    }
+
+    /// Every SHA the claim names, for ATTESTATION (the daemon's acquisition and
+    /// the attested `Verified` arm): the same reading as [`Self::claimed_shas`]
+    /// but without the plain-claim requirement. That requirement only guards
+    /// against a false `Contradicted`; an attested `Verified` is already capped by
+    /// the single-SHA rule, the other-commit rule and the strict hex-word cap, so
+    /// "committed <sha> with a small fix" can still be attested.
+    fn attestation_claimed_shas(text: &str) -> Vec<String> {
+        match Self::extract_sha_literal(text) {
+            Some(delimited) => vec![delimited],
+            None => Self::bare_sha_tokens(text, false),
         }
     }
 
@@ -1794,11 +1811,14 @@ fn is_commit_reachable_attested(e: &Evidence) -> bool {
         && is_attested_by(e, commit_reachable_attestors())
 }
 
-/// Every SHA a `git_commit` claim names: the delimited literal when there is
-/// one, otherwise the cue-gated bare tokens. Shared by the verifier and by the
-/// daemon's acquisition so both read the same claim the same way.
+/// Every SHA a `git_commit` claim names for attestation: the delimited literal
+/// when there is one, otherwise the cue-gated bare tokens. Shared by the attested
+/// `Verified` arm and by the daemon's acquisition so both read the claim the same
+/// way. Unlike the comparison that can make a `Contradicted`, it does not require
+/// a plain claim (FORNX-502), because attestation only ever raises a claim that
+/// the daemon itself observed.
 pub fn claimed_commit_shas(text: &str) -> Vec<String> {
-    GitOperationVerifier::claimed_shas(text)
+    GitOperationVerifier::attestation_claimed_shas(text)
 }
 
 fn is_attested_by(e: &Evidence, attestors: &[&str]) -> bool {
