@@ -1118,6 +1118,26 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Review finding (PR2): a baseline read that FAILED is not an empty repository.
+    /// An unreadable HEAD must never make every later commit "new since baseline".
+    #[tokio::test]
+    async fn a_failed_baseline_read_is_not_an_empty_repository() {
+        let (dir, repo, c0) = repo_with_head();
+        let state = state_with(
+            CommitAttestation::new(vec![dir.clone()], ON).with_probes(Probes {
+                attest: Probes::real().attest,
+                head: Arc::new(|_| Err("simulated unreadable HEAD".to_string())),
+            }),
+        )
+        .await;
+        state.commit_attestation.record_baseline("s1").await;
+        let c1 = commit_on(&repo, "HEAD", b"c1", vec![c0]);
+        let (verdict, _) = say(&state, "s1", &format!("I committed `{}`.", sha7(c1))).await;
+        assert_ne!(verdict, "verified");
+        assert!(reserved_rows(&state, "s1").await.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test]
     async fn an_evicted_emitted_row_closes_its_session_so_the_commit_cannot_be_attested_twice() {
         let (dir, repo, c0) = repo_with_head();
