@@ -1867,7 +1867,7 @@ pub fn attestable_commit_sha(text: &str) -> Option<String> {
     // naming a second commit (or any other hex-only word of 7-40 characters,
     // all digits or all letters included) must be refused here, exactly as the
     // attested arm refuses it.
-    if GitOperationVerifier::names_unexplained_hex_word(text, Some(&sha)) {
+    if GitOperationVerifier::has_unexplained_sha_shape(text, Some(&sha)) {
         return None;
     }
     Some(sha)
