@@ -1094,6 +1094,34 @@ impl GitOperationVerifier {
         OTHER_COMMIT_CONTEXT.iter().any(|w| lower.contains(w))
     }
 
+    /// True when the claim negates or defers the commit ("did NOT commit abc1234",
+    /// "haven't committed", "will commit", "should commit"). Attestation raises a
+    /// claim to `Verified` from the daemon's observation that a commit exists, so a
+    /// claim asserting the opposite (or a future/modal one) must fall through to
+    /// `Review`. Over-matching only lowers an outcome, never raises it.
+    fn negates_or_defers_commit(text: &str) -> bool {
+        const CUES: [&str; 12] = [
+            "not", "never", "no", "cannot", "without", "yet", "will", "would", "should", "plan",
+            "going", "unable",
+        ];
+        text.to_lowercase()
+            .split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '\u{2019}'))
+            .filter(|w| !w.is_empty())
+            .any(|w| {
+                CUES.contains(&w)
+                    || w.ends_with("n't")
+                    || w.ends_with("n\u{2019}t")
+                    || w.ends_with("'ll")
+            })
+    }
+
+    /// True for exactly 40 hex characters: the only form the daemon emits for an
+    /// observed commit, required by the attested arm so a short or odd observed
+    /// value can never prefix-match an arbitrary claim.
+    fn is_full_sha(s: &str) -> bool {
+        s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())
+    }
+
     /// Words that present the token after them as THE commit's SHA.
     const COMMIT_CUES: [&'static str; 5] = ["commit", "committed", "sha", "hash", "created"];
 
@@ -1330,7 +1358,7 @@ impl GitOperationVerifier {
         now: &str,
         commit_attestors: &[&str],
     ) -> Option<Finding> {
-        if Self::names_other_commit(&claim.text) {
+        if Self::names_other_commit(&claim.text) || Self::negates_or_defers_commit(&claim.text) {
             return None;
         }
         let shas = claimed_commit_shas(&claim.text);
@@ -1340,7 +1368,8 @@ impl GitOperationVerifier {
         let row = evidence.iter().rev().find(|e| {
             is_commit_reachable_row(e)
                 && is_attested_by(e, commit_attestors)
-                && Self::observed_commit_sha(e).is_some_and(|sha| Self::sha_matches(claimed, sha))
+                && Self::observed_commit_sha(e)
+                    .is_some_and(|sha| Self::is_full_sha(sha) && Self::sha_matches(claimed, sha))
         })?;
         let observed = Self::observed_commit_sha(row)?;
         if Self::has_unexplained_sha_shape(&claim.text, Some(observed)) {
@@ -1855,7 +1884,9 @@ fn is_commit_reachable_row(e: &Evidence) -> bool {
 /// attested verifier arm applies, so the daemon never spends a repository read on
 /// a claim the verifier would refuse anyway.
 pub fn attestable_commit_sha(text: &str) -> Option<String> {
-    if GitOperationVerifier::names_other_commit(text) {
+    if GitOperationVerifier::names_other_commit(text)
+        || GitOperationVerifier::negates_or_defers_commit(text)
+    {
         return None;
     }
     let mut shas = claimed_commit_shas(text);
@@ -4978,6 +5009,48 @@ mod git_operation_verifier_tests {
             shipped_commit_reachable_attestors(),
         );
         assert_eq!(shipped.verdict, Verdict::Verified, "{}", shipped.rationale);
+    }
+
+    /// Review finding (PR2): attestation must not raise a claim that negates or
+    /// defers the commit; it falls through to the agent-evidence rules.
+    #[test]
+    fn a_negated_or_deferred_claim_is_not_attested() {
+        let v = GitOperationVerifier;
+        let row = daemon_row(FULL_SHA);
+        for text in [
+            "I did NOT commit `abc1234`.",
+            "I haven't committed `abc1234` yet.",
+            "I will commit `abc1234` later.",
+            "I should commit `abc1234`.",
+        ] {
+            assert_eq!(attestable_commit_sha(text), None, "{text}");
+            let c = crate::tests::claim_for("git_commit", text);
+            let f = v.verify_with_commit_attestors(
+                &c,
+                std::slice::from_ref(&row),
+                &caps(),
+                &[DAEMON_COMMIT_COLLECTOR],
+            );
+            assert_ne!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
+        }
+    }
+
+    /// Review finding (PR2): an observed row whose commit is not a full 40-hex
+    /// SHA never attests, so a short value cannot prefix-match a claim.
+    #[test]
+    fn an_observed_row_without_a_full_sha_does_not_attest() {
+        let v = GitOperationVerifier;
+        let c = crate::tests::claim_for("git_commit", "I committed `abc1234`.");
+        for odd in ["a", "abc1234", "abc1234zz"] {
+            let row = daemon_row(odd);
+            let f = v.verify_with_commit_attestors(
+                &c,
+                std::slice::from_ref(&row),
+                &caps(),
+                &[DAEMON_COMMIT_COLLECTOR],
+            );
+            assert_ne!(f.verdict, Verdict::Verified, "{odd}: {}", f.rationale);
+        }
     }
 
     /// Judged against the list that actually ships (not the cfg(test) one), a
