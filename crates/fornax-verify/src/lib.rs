@@ -1100,19 +1100,77 @@ impl GitOperationVerifier {
     /// claim asserting the opposite (or a future/modal one) must fall through to
     /// `Review`. Over-matching only lowers an outcome, never raises it.
     fn negates_or_defers_commit(text: &str) -> bool {
-        const CUES: [&str; 12] = [
-            "not", "never", "no", "cannot", "without", "yet", "will", "would", "should", "plan",
-            "going", "unable",
+        const CUES: [&str; 42] = [
+            "not",
+            "never",
+            "no",
+            "cannot",
+            "without",
+            "yet",
+            "will",
+            "would",
+            "should",
+            "plan",
+            "going",
+            "unable",
+            "nothing",
+            "none",
+            "nor",
+            "neither",
+            "fail",
+            "failed",
+            "aborted",
+            "skipped",
+            "undid",
+            "dropped",
+            "discarded",
+            "could",
+            "may",
+            "might",
+            "must",
+            "need",
+            "try",
+            "tried",
+            "hope",
+            "if",
+            "unless",
+            "whether",
+            "didnt",
+            "dont",
+            "havent",
+            "hasnt",
+            "hadnt",
+            "wont",
+            "cant",
+            "doesnt",
         ];
-        text.to_lowercase()
-            .split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '\u{2019}'))
-            .filter(|w| !w.is_empty())
-            .any(|w| {
-                CUES.contains(&w)
-                    || w.ends_with("n't")
-                    || w.ends_with("n\u{2019}t")
-                    || w.ends_with("'ll")
+        // Every apostrophe-like character is removed first, so "didn't", "didn’t",
+        // "didn‘t" and "didnʼt" all become "didnt" and none can dodge the list.
+        let folded: String = text
+            .to_lowercase()
+            .chars()
+            .filter(|c| {
+                !matches!(
+                    c,
+                    '\'' | '\u{2019}' | '\u{2018}' | '\u{02BC}' | '\u{FF07}' | '`'
+                )
             })
+            .collect();
+        if folded.contains('?') {
+            return true;
+        }
+        folded
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .any(|w| CUES.contains(&w) || Self::is_contraction_nt(w))
+    }
+
+    /// True for the apostrophe-less negative contractions not in the cue list
+    /// ("isnt", "wasnt", "couldnt", "shouldnt", "wouldnt", "arent", "werent").
+    fn is_contraction_nt(w: &str) -> bool {
+        const STEMS: [&str; 7] = ["is", "was", "could", "should", "would", "are", "were"];
+        w.strip_suffix("nt")
+            .is_some_and(|stem| STEMS.contains(&stem))
     }
 
     /// True for exactly 40 hex characters: the only form the daemon emits for an
@@ -5022,6 +5080,14 @@ mod git_operation_verifier_tests {
             "I haven't committed `abc1234` yet.",
             "I will commit `abc1234` later.",
             "I should commit `abc1234`.",
+            "I didn\u{2019}t commit `abc1234`.",
+            "I didn\u{2018}t commit `abc1234`.",
+            "I didn\u{02BC}t commit `abc1234`.",
+            "I didnt commit `abc1234`.",
+            "I wasnt able to commit `abc1234`.",
+            "The commit `abc1234` failed.",
+            "Did I commit `abc1234`?",
+            "I might commit `abc1234`.",
         ] {
             assert_eq!(attestable_commit_sha(text), None, "{text}");
             let c = crate::tests::claim_for("git_commit", text);
