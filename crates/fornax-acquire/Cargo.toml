@@ -23,3 +23,6 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 
 [dev-dependencies]
+# Builds real commit history for the FORNX-501 attestation probe tests (object
+# database only, no `git` subprocess); same pin as fornax-vcs.
+gix = { version = "0.90", features = ["max-performance"] }

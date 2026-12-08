@@ -194,6 +194,42 @@ pub enum ProvenanceVerdict {
     Quarantined { reason: String },
 }
 
+/// FORNX-501: the collector name the daemon stamps on a `CommitReachable`
+/// observation it made itself. Reserved: it is never registered in
+/// [`CollectorAuthority::known_sensors`] (so no ingest-socket client can ever
+/// assert it), and [`admission_decision`] admits a row carrying it only when
+/// the row arrived with [`EvidenceOrigin::DaemonAcquisition`].
+pub const DAEMON_COMMIT_COLLECTOR: &str = "fornax_daemon_commit_collector_v1";
+
+/// Collector names only the daemon itself may stamp. Compared exactly:
+/// look-alike names are ordinary unregistered collectors and are quarantined
+/// by [`authorize_evidence_source`] like any other unknown name.
+pub fn is_reserved_collector_name(name: &str) -> bool {
+    name == DAEMON_COMMIT_COLLECTOR
+}
+
+/// Drop every evidence row that carries a reserved collector name unless its
+/// id is in `emitted_ids`, the ids the daemon itself minted for the call in
+/// progress. A reserved-name row in the store (a forged direct write, or a
+/// stale row from an earlier call) therefore never reaches a verifier; the
+/// daemon re-derives attestation live for each call instead of trusting what
+/// is persisted.
+pub fn strip_reserved_collector_rows(
+    evidence: Vec<Evidence>,
+    emitted_ids: &HashSet<Uuid>,
+) -> Vec<Evidence> {
+    evidence
+        .into_iter()
+        .filter(|e| {
+            let reserved = e
+                .source
+                .as_ref()
+                .is_some_and(|s| is_reserved_collector_name(&s.sensor_name));
+            !reserved || emitted_ids.contains(&e.id)
+        })
+        .collect()
+}
+
 /// Check one [`EvidenceSource`] against `authority` (AC1). Reads only
 /// `authority` and the source's own `sensor_name`/`trust_class` — never
 /// infers authorization from any other field on the source or its owning
@@ -352,6 +388,19 @@ pub fn admission_decision(
                      own say-so"
                 .to_string(),
         },
+        EvidenceOrigin::PrivilegedExecutor
+            if evidence
+                .source
+                .as_ref()
+                .is_some_and(|s| is_reserved_collector_name(&s.sensor_name)) =>
+        {
+            AdmissionVerdict::Quarantined {
+                reason: format!(
+                    "collector name '{DAEMON_COMMIT_COLLECTOR}' is reserved for the daemon's \
+                     own acquisition path and cannot arrive from a privileged executor"
+                ),
+            }
+        }
         EvidenceOrigin::DaemonAcquisition | EvidenceOrigin::PrivilegedExecutor => {
             // Authorized by origin alone: the daemon/executor is the
             // collector here, so a missing `source` is expected, not a
@@ -361,6 +410,18 @@ pub fn admission_decision(
             AdmissionVerdict::Admitted
         }
         EvidenceOrigin::UdsIngest => {
+            if evidence
+                .source
+                .as_ref()
+                .is_some_and(|s| is_reserved_collector_name(&s.sensor_name))
+            {
+                return AdmissionVerdict::Quarantined {
+                    reason: format!(
+                        "collector name '{DAEMON_COMMIT_COLLECTOR}' is reserved for the \
+                         daemon's own acquisition path and cannot arrive over the ingest socket"
+                    ),
+                };
+            }
             let Some(source) = &evidence.source else {
                 return AdmissionVerdict::Quarantined {
                     reason: "uds-ingest evidence with no EvidenceSource cannot be vouched for"
@@ -1643,5 +1704,111 @@ mod tests {
             None,
         );
         assert_eq!(outcome.admitted[0].id, original_id);
+    }
+
+    // -----------------------------------------------------------------
+    // FORNX-501: the reserved daemon commit collector name.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn reserved_commit_collector_is_not_a_registered_sensor() {
+        let authority = CollectorAuthority::known_sensors();
+        assert!(!authority.is_registered(DAEMON_COMMIT_COLLECTOR));
+        assert!(is_reserved_collector_name(DAEMON_COMMIT_COLLECTOR));
+    }
+
+    #[test]
+    fn reserved_name_is_matched_exactly() {
+        for look_alike in [
+            "fornax_daemon_commit_collector_v2",
+            "Fornax_Daemon_Commit_Collector_V1",
+            "fornax_daemon_commit_collector_v1 ",
+            "fornax_daemon_commit_collector",
+            "claude_git_working_tree_sensor_v1",
+        ] {
+            assert!(!is_reserved_collector_name(look_alike), "{look_alike}");
+        }
+    }
+
+    #[test]
+    fn ingest_socket_cannot_assert_the_reserved_name_even_if_registered() {
+        let ev = evidence_with("s1", DAEMON_COMMIT_COLLECTOR, TrustClass::HostObserved);
+        for authority in [
+            CollectorAuthority::known_sensors(),
+            // A mis-registration must not be enough: the reserved check comes first.
+            CollectorAuthority::new()
+                .authorize_sensor(DAEMON_COMMIT_COLLECTOR, TrustClass::HostObserved),
+        ] {
+            let v = admission_decision(
+                &ev,
+                EvidenceOrigin::UdsIngest,
+                &authority,
+                SessionOwner::Single(Provider::ClaudeCode),
+            );
+            assert!(matches!(v, AdmissionVerdict::Quarantined { .. }), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn only_daemon_acquisition_may_carry_the_reserved_name() {
+        let ev = evidence_with("s1", DAEMON_COMMIT_COLLECTOR, TrustClass::HostObserved);
+        let authority = CollectorAuthority::known_sensors();
+        let owner = SessionOwner::Single(Provider::ClaudeCode);
+        assert_eq!(
+            admission_decision(&ev, EvidenceOrigin::DaemonAcquisition, &authority, owner),
+            AdmissionVerdict::Admitted
+        );
+        for origin in [EvidenceOrigin::PrivilegedExecutor, EvidenceOrigin::Unknown] {
+            let v = admission_decision(&ev, origin, &authority, owner);
+            assert!(
+                matches!(v, AdmissionVerdict::Quarantined { .. }),
+                "{origin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn look_alike_collector_name_over_ingest_is_quarantined_as_unregistered() {
+        let ev = evidence_with(
+            "s1",
+            "fornax_daemon_commit_collector_v2",
+            TrustClass::HostObserved,
+        );
+        let v = admission_decision(
+            &ev,
+            EvidenceOrigin::UdsIngest,
+            &CollectorAuthority::known_sensors(),
+            SessionOwner::Single(Provider::ClaudeCode),
+        );
+        assert!(matches!(v, AdmissionVerdict::Quarantined { .. }));
+    }
+
+    #[test]
+    fn strip_reserved_rows_keeps_only_rows_the_daemon_just_emitted() {
+        let ordinary = evidence_with(
+            "s1",
+            "claude_bash_exit_code_sensor_v1",
+            TrustClass::AgentAdjacent,
+        );
+        let mut unsourced = evidence_with("s1", "x", TrustClass::AgentAdjacent);
+        unsourced.source = None;
+        let forged = evidence_with("s1", DAEMON_COMMIT_COLLECTOR, TrustClass::HostObserved);
+        let emitted = evidence_with("s1", DAEMON_COMMIT_COLLECTOR, TrustClass::HostObserved);
+        let allowed: HashSet<Uuid> = [emitted.id].into_iter().collect();
+
+        let kept = strip_reserved_collector_rows(
+            vec![
+                ordinary.clone(),
+                unsourced.clone(),
+                forged.clone(),
+                emitted.clone(),
+            ],
+            &allowed,
+        );
+        let ids: Vec<Uuid> = kept.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![ordinary.id, unsourced.id, emitted.id]);
+
+        let none = strip_reserved_collector_rows(vec![forged, emitted], &HashSet::new());
+        assert!(none.is_empty());
     }
 }

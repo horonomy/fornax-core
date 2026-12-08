@@ -308,6 +308,160 @@ pub fn path_status(claimed_path: &Path) -> Result<PathStatus, VcsError> {
     })
 }
 
+/// Upper bound on commits visited while deciding whether a commit is new since
+/// a baseline (FORNX-501). A walk that would exceed it is an error, never a
+/// guess: the caller treats the commit as unattested.
+pub const MAX_NEW_COMMIT_WALK: usize = 20_000;
+
+/// What [`resolve_new_commit`] decided about one claimed commit prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitResolution {
+    /// The prefix names exactly one object, it is a commit, it is reachable
+    /// from `HEAD`, and it is not reachable from the baseline commit.
+    NewSinceBaseline { full_sha: String },
+    /// A commit exists but is not (reachable from `HEAD` and unreachable from
+    /// the baseline): pre-existing history, a side branch, or an abandoned one.
+    NotNewSinceBaseline,
+    /// No object in the repository has this prefix.
+    NotFound,
+    /// More than one object (of any kind) shares this prefix.
+    Ambiguous,
+    /// Exactly one object matched, but it is not a commit.
+    NotACommit,
+}
+
+/// Open the repository whose working directory is exactly `root`: no upward
+/// discovery, no system or user git configuration, bare repositories refused.
+/// `root` is an operator-configured acquisition root, never an agent path.
+fn open_exact(root: &Path) -> Result<gix::Repository, VcsError> {
+    let repo = gix::open_opts(root, gix::open::Options::isolated())
+        .map_err(|e| VcsError::Open(e.to_string()))?;
+    let work_dir = repo
+        .workdir()
+        .ok_or_else(|| VcsError::Open(format!("{} is a bare repository", root.display())))?;
+    let same = match (work_dir.canonicalize(), root.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if !same {
+        return Err(VcsError::Open(format!(
+            "{} is not the working directory of the repository opened there",
+            root.display()
+        )));
+    }
+    Ok(repo)
+}
+
+/// `HEAD`'s full commit SHA for the repository rooted exactly at `root`:
+/// `Ok(None)` only for a real unborn `HEAD` (a repository with no commits).
+/// Any other failure to read `HEAD` is an error, never folded into `None`,
+/// because a caller records the result as a session baseline and an absent
+/// baseline would make every commit look new.
+pub fn head_commit_exact(root: &Path) -> Result<Option<String>, VcsError> {
+    let repo = open_exact(root)?;
+    let head = repo
+        .head()
+        .map_err(|e| VcsError::Status(format!("failed to read HEAD: {e}")))?;
+    match head.id() {
+        Some(id) => Ok(Some(id.to_string())),
+        None if head.is_unborn() => Ok(None),
+        None => Err(VcsError::Status(
+            "HEAD does not resolve to a commit".to_string(),
+        )),
+    }
+}
+
+/// Decide whether `claimed` (a 7-40 character hex prefix) names a commit that
+/// is reachable from the current `HEAD` of the repository rooted exactly at
+/// `root` and NOT reachable from `baseline` (`None`: the repository had no
+/// commits at baseline, so every commit reachable from `HEAD` is new).
+///
+/// The prefix is resolved against the object database, never as a ref name,
+/// and an ambiguous prefix (any object kind) is refused. `baseline` must name a
+/// commit that still exists; a missing baseline is an error, not "no baseline".
+/// In-process `gix` only: no subprocess, no network.
+pub fn resolve_new_commit(
+    root: &Path,
+    claimed: &str,
+    baseline: Option<&str>,
+) -> Result<CommitResolution, VcsError> {
+    let claimed = claimed.to_ascii_lowercase();
+    if !(7..=40).contains(&claimed.len()) || !claimed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(VcsError::Status(format!(
+            "claimed commit is not a 7-40 character hex prefix ({} characters)",
+            claimed.chars().count()
+        )));
+    }
+    let repo = open_exact(root)?;
+
+    let id = if claimed.len() == 40 {
+        let id = gix::ObjectId::from_hex(claimed.as_bytes())
+            .map_err(|e| VcsError::Status(e.to_string()))?;
+        if !repo.has_object(id) {
+            return Ok(CommitResolution::NotFound);
+        }
+        id
+    } else {
+        let prefix =
+            gix::hash::Prefix::from_hex(&claimed).map_err(|e| VcsError::Status(e.to_string()))?;
+        match repo
+            .objects
+            .lookup_prefix(prefix, None)
+            .map_err(|e| VcsError::Status(e.to_string()))?
+        {
+            None => return Ok(CommitResolution::NotFound),
+            Some(Err(())) => return Ok(CommitResolution::Ambiguous),
+            Some(Ok(id)) => id,
+        }
+    };
+    // Header only: a prefix naming a huge blob is not read into memory.
+    let header = repo
+        .find_header(id)
+        .map_err(|e| VcsError::Status(e.to_string()))?;
+    if header.kind() != gix::object::Kind::Commit {
+        return Ok(CommitResolution::NotACommit);
+    }
+
+    let head = repo
+        .head()
+        .map_err(|e| VcsError::Status(format!("failed to read HEAD: {e}")))?;
+    let Some(head_id) = head.id() else {
+        return if head.is_unborn() {
+            Ok(CommitResolution::NotNewSinceBaseline)
+        } else {
+            Err(VcsError::Status(
+                "HEAD does not resolve to a commit".to_string(),
+            ))
+        };
+    };
+
+    let mut walk = repo.rev_walk([head_id.detach()]);
+    if let Some(baseline) = baseline {
+        let baseline = gix::ObjectId::from_hex(baseline.as_bytes())
+            .map_err(|e| VcsError::Status(format!("invalid baseline commit: {e}")))?;
+        repo.find_commit(baseline)
+            .map_err(|e| VcsError::Status(format!("baseline commit is unreadable: {e}")))?;
+        walk = walk.with_hidden([baseline]);
+    }
+    let walk = walk
+        .all()
+        .map_err(|e| VcsError::Status(format!("failed to start history walk: {e}")))?;
+    for (visited, info) in walk.enumerate() {
+        if visited >= MAX_NEW_COMMIT_WALK {
+            return Err(VcsError::Status(format!(
+                "history walk exceeded {MAX_NEW_COMMIT_WALK} commits"
+            )));
+        }
+        let info = info.map_err(|e| VcsError::Status(format!("history walk failed: {e}")))?;
+        if info.id == id {
+            return Ok(CommitResolution::NewSinceBaseline {
+                full_sha: id.to_string(),
+            });
+        }
+    }
+    Ok(CommitResolution::NotNewSinceBaseline)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,5 +803,183 @@ mod tests {
         let result = path_status(&bogus_dir.join("claimed.txt"));
 
         assert!(matches!(result, Err(VcsError::Open(_))), "{result:?}");
+    }
+
+    // -----------------------------------------------------------------
+    // FORNX-501: head_commit_exact / resolve_new_commit.
+    // -----------------------------------------------------------------
+
+    /// One commit with `parents`, written to `reference` (object database
+    /// and ref only, no `git` CLI).
+    fn commit_with_parents(
+        repo: &gix::Repository,
+        reference: &str,
+        content: &[u8],
+        parents: Vec<gix::ObjectId>,
+    ) -> gix::ObjectId {
+        let blob_id = repo.write_blob(content).expect("write blob").detach();
+        let tree = gix::objs::Tree {
+            entries: vec![gix::objs::tree::Entry {
+                mode: gix::objs::tree::EntryKind::Blob.into(),
+                filename: "f.txt".into(),
+                oid: blob_id,
+            }],
+        };
+        let tree_id = repo.write_object(&tree).expect("write tree").detach();
+        repo.commit(
+            reference,
+            std::str::from_utf8(content).expect("utf8 message"),
+            tree_id,
+            parents,
+        )
+        .expect("commit")
+        .detach()
+    }
+
+    fn repo_with_baseline(dir: &Path) -> (gix::Repository, gix::ObjectId) {
+        gix::init(dir).expect("gix::init");
+        let repo = test_repo_with_identity(dir);
+        let c0 = commit_with_parents(&repo, "HEAD", b"c0", vec![]);
+        (repo, c0)
+    }
+
+    #[test]
+    fn head_commit_exact_is_none_only_for_an_unborn_head() {
+        let dir = temp_dir();
+        gix::init(&dir).expect("gix::init");
+        assert_eq!(
+            head_commit_exact(&dir).expect("unborn is not an error"),
+            None
+        );
+        let repo = test_repo_with_identity(&dir);
+        let c0 = commit_with_parents(&repo, "HEAD", b"c0", vec![]);
+        assert_eq!(head_commit_exact(&dir).unwrap(), Some(c0.to_string()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn exact_open_never_discovers_upward_or_accepts_a_non_repo() {
+        let dir = temp_dir();
+        let (_repo, c0) = repo_with_baseline(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(
+            head_commit_exact(&sub).is_err(),
+            "a subdirectory is not a root"
+        );
+        assert!(resolve_new_commit(&sub, &c0.to_string(), None).is_err());
+        let plain = temp_dir();
+        assert!(head_commit_exact(&plain).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&plain).ok();
+    }
+
+    #[test]
+    fn a_commit_made_after_the_baseline_is_new_by_prefix_full_sha_and_case() {
+        let dir = temp_dir();
+        let (repo, c0) = repo_with_baseline(&dir);
+        let c1 = commit_with_parents(&repo, "HEAD", b"c1", vec![c0]);
+        let base = c0.to_string();
+        let full = c1.to_string();
+        for claimed in [
+            full[..7].to_string(),
+            full[..12].to_string(),
+            full.clone(),
+            full.to_uppercase(),
+        ] {
+            assert_eq!(
+                resolve_new_commit(&dir, &claimed, Some(&base)).unwrap(),
+                CommitResolution::NewSinceBaseline {
+                    full_sha: full.clone()
+                },
+                "{claimed}"
+            );
+        }
+        // A later commit does not unmake the earlier one.
+        commit_with_parents(&repo, "HEAD", b"c2", vec![c1]);
+        assert_eq!(
+            resolve_new_commit(&dir, &full[..7], Some(&base)).unwrap(),
+            CommitResolution::NewSinceBaseline { full_sha: full }
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_baseline_and_its_history_are_not_new() {
+        let dir = temp_dir();
+        let (repo, c0) = repo_with_baseline(&dir);
+        let c1 = commit_with_parents(&repo, "HEAD", b"c1", vec![c0]);
+        let baseline = c1.to_string();
+        commit_with_parents(&repo, "HEAD", b"c2", vec![c1]);
+        for old in [c0, c1] {
+            assert_eq!(
+                resolve_new_commit(&dir, &old.to_string()[..7], Some(&baseline)).unwrap(),
+                CommitResolution::NotNewSinceBaseline
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn no_baseline_means_every_reachable_commit_is_new() {
+        let dir = temp_dir();
+        let (_repo, c0) = repo_with_baseline(&dir);
+        assert_eq!(
+            resolve_new_commit(&dir, &c0.to_string()[..8], None).unwrap(),
+            CommitResolution::NewSinceBaseline {
+                full_sha: c0.to_string()
+            }
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_side_branch_commit_is_not_reachable_from_head() {
+        let dir = temp_dir();
+        let (repo, c0) = repo_with_baseline(&dir);
+        let side = commit_with_parents(&repo, "refs/heads/side", b"side", vec![c0]);
+        commit_with_parents(&repo, "HEAD", b"c1", vec![c0]);
+        assert_eq!(
+            resolve_new_commit(&dir, &side.to_string()[..7], Some(&c0.to_string())).unwrap(),
+            CommitResolution::NotNewSinceBaseline
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unknown_non_commit_and_malformed_inputs_never_resolve_as_new() {
+        let dir = temp_dir();
+        let (repo, c0) = repo_with_baseline(&dir);
+        commit_with_parents(&repo, "HEAD", b"c1", vec![c0]);
+        let base = c0.to_string();
+        assert_eq!(
+            resolve_new_commit(&dir, "deadbee", Some(&base)).unwrap(),
+            CommitResolution::NotFound
+        );
+        let blob = repo
+            .write_blob(b"just a blob")
+            .unwrap()
+            .detach()
+            .to_string();
+        assert_eq!(
+            resolve_new_commit(&dir, &blob, Some(&base)).unwrap(),
+            CommitResolution::NotACommit
+        );
+        for bad in ["", "abc123", "zzzzzzz", &"a".repeat(41), "main", "HEAD~1"] {
+            assert!(resolve_new_commit(&dir, bad, Some(&base)).is_err(), "{bad}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_missing_or_malformed_baseline_is_an_error_not_no_baseline() {
+        let dir = temp_dir();
+        let (repo, c0) = repo_with_baseline(&dir);
+        let c1 = commit_with_parents(&repo, "HEAD", b"c1", vec![c0]);
+        let claimed = &c1.to_string()[..7];
+        let absent = "0123456789abcdef0123456789abcdef01234567";
+        assert!(resolve_new_commit(&dir, claimed, Some(absent)).is_err());
+        assert!(resolve_new_commit(&dir, claimed, Some("not-a-sha")).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
