@@ -1149,7 +1149,24 @@ impl GitOperationVerifier {
             "itll",
         ];
         const APOSTROPHES: [char; 5] = ['\'', '\u{2019}', '\u{2018}', '\u{02BC}', '\u{FF07}'];
-        let lower = text.to_lowercase();
+        // A backtick BETWEEN two letters ("didn`t") is an apostrophe spelling; a
+        // backtick bordering a non-letter (a quoted SHA) stays a separator.
+        let chars: Vec<char> = text.to_lowercase().chars().collect();
+        let lower: String = chars
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                let letter_at = |j: Option<usize>| {
+                    j.and_then(|j| chars.get(j))
+                        .is_some_and(|n| n.is_alphabetic())
+                };
+                if c == '`' && letter_at(i.checked_sub(1)) && letter_at(Some(i + 1)) {
+                    '\''
+                } else {
+                    c
+                }
+            })
+            .collect();
         if lower.contains('?') {
             return true;
         }
@@ -5107,6 +5124,8 @@ mod git_operation_verifier_tests {
             "I mustn't commit `abc1234`.",
             "I did not`abc1234`.",
             "I never`abc1234`.",
+            "I didn`t commit abc1234def0.",
+            "I haven`t committed abc1234def0.",
         ] {
             assert_eq!(attestable_commit_sha(text), None, "{text}");
             let c = crate::tests::claim_for("git_commit", text);
