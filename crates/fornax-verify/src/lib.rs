@@ -1100,7 +1100,7 @@ impl GitOperationVerifier {
     /// claim asserting the opposite (or a future/modal one) must fall through to
     /// `Review`. Over-matching only lowers an outcome, never raises it.
     fn negates_or_defers_commit(text: &str) -> bool {
-        const CUES: [&str; 42] = [
+        const CUES: [&str; 46] = [
             "not",
             "never",
             "no",
@@ -1143,22 +1143,33 @@ impl GitOperationVerifier {
             "wont",
             "cant",
             "doesnt",
+            "ill",
+            "youll",
+            "theyll",
+            "itll",
         ];
-        // Every apostrophe-like character is removed first, so "didn't", "didn’t",
-        // "didn‘t" and "didnʼt" all become "didnt" and none can dodge the list.
-        let folded: String = text
-            .to_lowercase()
-            .chars()
-            .filter(|c| {
-                !matches!(
-                    c,
-                    '\'' | '\u{2019}' | '\u{2018}' | '\u{02BC}' | '\u{FF07}' | '`'
-                )
-            })
-            .collect();
-        if folded.contains('?') {
+        const APOSTROPHES: [char; 5] = ['\'', '\u{2019}', '\u{2018}', '\u{02BC}', '\u{FF07}'];
+        let lower = text.to_lowercase();
+        if lower.contains('?') {
             return true;
         }
+        // Two independent readings, so neither can hide a cue from the other.
+        // (1) Apostrophes kept in-word and normalised: catches "didn't", "mustn't",
+        // "i'll" in any apostrophe spelling. Backticks and every other non-word
+        // character stay separators, so a cue touching a quoted SHA is still a word.
+        let kept = lower
+            .split(|c: char| !(c.is_alphanumeric() || APOSTROPHES.contains(&c)))
+            .filter(|w| !w.is_empty())
+            .map(|w| w.replace(APOSTROPHES, "'"));
+        for w in kept {
+            let w = w.trim_matches('\'');
+            if w.ends_with("n't") || w.ends_with("'ll") || w.ends_with("'d") {
+                return true;
+            }
+        }
+        // (2) Apostrophes deleted ("didnt", "didn\u{2018}t" -> "didnt"): cue list and
+        // negative-contraction stems. Backtick is NOT deleted, only apostrophes.
+        let folded: String = lower.chars().filter(|c| !APOSTROPHES.contains(c)).collect();
         folded
             .split(|c: char| !c.is_alphanumeric())
             .filter(|w| !w.is_empty())
@@ -1166,11 +1177,15 @@ impl GitOperationVerifier {
     }
 
     /// True for the apostrophe-less negative contractions not in the cue list
-    /// ("isnt", "wasnt", "couldnt", "shouldnt", "wouldnt", "arent", "werent").
+    /// ("isnt", "wasnt", "couldnt", "mustnt", "neednt", "arent", "shant", "aint").
     fn is_contraction_nt(w: &str) -> bool {
-        const STEMS: [&str; 7] = ["is", "was", "could", "should", "would", "are", "were"];
-        w.strip_suffix("nt")
-            .is_some_and(|stem| STEMS.contains(&stem))
+        const STEMS: [&str; 14] = [
+            "is", "was", "could", "should", "would", "are", "were", "must", "need", "might", "may",
+            "ought", "dare", "did",
+        ];
+        matches!(w, "shant" | "aint")
+            || w.strip_suffix("nt")
+                .is_some_and(|stem| STEMS.contains(&stem))
     }
 
     /// True for exactly 40 hex characters: the only form the daemon emits for an
@@ -5088,6 +5103,10 @@ mod git_operation_verifier_tests {
             "The commit `abc1234` failed.",
             "Did I commit `abc1234`?",
             "I might commit `abc1234`.",
+            "I'll commit `abc1234`.",
+            "I mustn't commit `abc1234`.",
+            "I did not`abc1234`.",
+            "I never`abc1234`.",
         ] {
             assert_eq!(attestable_commit_sha(text), None, "{text}");
             let c = crate::tests::claim_for("git_commit", text);
