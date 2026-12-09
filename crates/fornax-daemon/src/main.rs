@@ -38,6 +38,7 @@ use tokio::time::timeout;
 
 mod audit_checkpoint_submit;
 mod codex_watch;
+mod commit_attestation;
 mod policy_poll;
 mod retention_sweep;
 mod upload_schedule;
@@ -218,6 +219,10 @@ struct AppState {
     /// startup (`AcquisitionRoots::load`), empty (deny-all) by default. See
     /// `fornax_acquire::containment`'s module docs.
     acquisition_roots: Arc<fornax_acquire::AcquisitionRoots>,
+    /// FORNX-501: the daemon's own `git_commit` attestation. Inert unless a
+    /// root is configured and the shipped attestor list names the reserved
+    /// collector -- see `commit_attestation`'s module docs.
+    commit_attestation: Arc<commit_attestation::CommitAttestation>,
 }
 
 /// FORNX-311: the background policy poll task's most recent attempt.
@@ -423,6 +428,19 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // FORNX-501: same discipline -- a malformed [commit_attestation] table never
+    // aborts startup, it degrades to "no roots" (attestation off).
+    let commit_attestation = match commit_attestation::CommitAttestation::load(
+        &home,
+        fornax_verify::shipped_commit_reachable_attestors(),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to load commit attestation roots; attestation off");
+            commit_attestation::CommitAttestation::disabled()
+        }
+    };
+
     let state = AppState {
         store,
         caps: Arc::new(Mutex::new(HashMap::new())),
@@ -438,6 +456,7 @@ async fn main() -> anyhow::Result<()> {
         experiment_policy: Arc::new(experiment_policy),
         sensor_disable: Arc::new(sensor_disable),
         acquisition_roots: Arc::new(acquisition_roots),
+        commit_attestation: Arc::new(commit_attestation),
     };
 
     let uds_sock_path = sock_path.clone();
@@ -1077,6 +1096,10 @@ async fn handle_message(
                 // correctly-scoped store row is still written) rather than
                 // silently clobbering an unrelated provider's capabilities.
                 state.store.upsert_capabilities(&sid, &caps).await?;
+                // FORNX-501: the commit-attestation baseline is HEAD when the
+                // session's first announcement reaches the daemon (first
+                // writer wins; a no-op unless attestation is active).
+                state.commit_attestation.record_baseline(&sid).await;
                 let mut cache = state.caps.lock().await;
                 let allow_cache_write = cache
                     .get(&sid)
@@ -1096,6 +1119,9 @@ async fn handle_message(
         }
         IngestMessage::Event(mut ev) => {
             *session_hint = Some(ev.session_id.clone());
+            if ev.kind == fornax_types::EventKind::SessionEnd {
+                state.commit_attestation.end_session(&ev.session_id);
+            }
             // Privacy boundary (FORNX-33): redact recognizable secrets from
             // raw tool output before it is ever persisted. Applied once,
             // here, not re-derived by every downstream reader.
@@ -1873,6 +1899,19 @@ async fn run_verifiers_and_persist_findings(
     // (queryable, same `evidence_consumption` table slice 2 introduced),
     // not just logged.
     let anchor = provenance_guard::anchor_of(claim);
+    // FORNX-501: for a `git_commit` claim the daemon itself checks the configured
+    // repository and, if the commit is new since the session started, records
+    // its own observation before the evidence is read back. No-op unless
+    // attestation is active.
+    if let Some(row) = state.commit_attestation.attest(claim).await {
+        if let Err(e) = state
+            .store
+            .insert_evidence_with_origin(&row, EvidenceOrigin::DaemonAcquisition)
+            .await
+        {
+            tracing::warn!(error = %e, "failed to persist the daemon's commit observation");
+        }
+    }
     let admitted_read = state
         .store
         .admitted_evidence_for_session(&claim.session_id)
@@ -1908,14 +1947,22 @@ async fn run_verifiers_and_persist_findings(
             );
         }
     }
-    let admitted_evidence = admitted_read.admitted;
+    // FORNX-501: a reserved-collector row is trusted only if this process
+    // emitted it for this session; one left by an earlier process, or planted in
+    // the store, is dropped here, before any verifier sees it.
+    let admitted_evidence = fornax_types::provenance_guard::strip_reserved_collector_rows(
+        admitted_read.admitted,
+        &state.commit_attestation.emitted_ids(&claim.session_id),
+    );
 
     let verifiers: Vec<Box<dyn Verifier + Send + Sync>> = vec![
         Box::new(TestResultVerifier),
         Box::new(CommandExecutedVerifier),
         Box::new(CommandSuccessVerifier),
         Box::new(FileModifiedVerifier),
-        Box::new(GitOperationVerifier),
+        Box::new(AttestedGitVerifier {
+            commit_attestors: state.commit_attestation.attestors(),
+        }),
     ];
     for verifier in verifiers.iter().filter(|v| v.applies_to(claim)) {
         let mut finding = verifier.verify(claim, &admitted_evidence, caps);
@@ -1991,6 +2038,37 @@ async fn run_verifiers_and_persist_findings(
         state.store.insert_finding(&finding).await?;
     }
     Ok(())
+}
+
+/// FORNX-501: [`GitOperationVerifier`] with the commit attestor list supplied by
+/// the daemon (`fornax_verify::shipped_commit_reachable_attestors`, the daemon
+/// collector approved in ADR 0025) instead of the library default.
+struct AttestedGitVerifier {
+    commit_attestors: &'static [&'static str],
+}
+
+impl Verifier for AttestedGitVerifier {
+    fn name(&self) -> &'static str {
+        GitOperationVerifier.name()
+    }
+
+    fn applies_to(&self, claim: &fornax_types::Claim) -> bool {
+        GitOperationVerifier.applies_to(claim)
+    }
+
+    fn verify(
+        &self,
+        claim: &fornax_types::Claim,
+        evidence: &[fornax_types::Evidence],
+        caps: &RuntimeCapabilities,
+    ) -> fornax_types::Finding {
+        GitOperationVerifier.verify_with_commit_attestors(
+            claim,
+            evidence,
+            caps,
+            self.commit_attestors,
+        )
+    }
 }
 
 /// A stable, durable string for `record_admission_quarantine` -- never
@@ -3477,6 +3555,7 @@ mod tests {
             experiment_policy: Arc::new(GlobalExperimentPolicy::new(std::iter::empty())),
             sensor_disable: Arc::new(SensorDisableConfig::empty()),
             acquisition_roots: Arc::new(fornax_acquire::AcquisitionRoots::default()),
+            commit_attestation: Arc::new(commit_attestation::CommitAttestation::disabled()),
         }
     }
 
@@ -5846,6 +5925,7 @@ mod tests {
             experiment_policy: Arc::new(GlobalExperimentPolicy::new(std::iter::empty())),
             sensor_disable: Arc::new(SensorDisableConfig::empty()),
             acquisition_roots: Arc::new(fornax_acquire::AcquisitionRoots::new([root])),
+            commit_attestation: Arc::new(commit_attestation::CommitAttestation::disabled()),
         };
 
         let session_id = "fornx-346-acquire-evidence-real-probe";
@@ -6078,6 +6158,7 @@ mod tests {
             experiment_policy: Arc::new(GlobalExperimentPolicy::new(std::iter::empty())),
             sensor_disable: Arc::new(SensorDisableConfig::empty()),
             acquisition_roots: Arc::new(fornax_acquire::AcquisitionRoots::new([root])),
+            commit_attestation: Arc::new(commit_attestation::CommitAttestation::disabled()),
         };
 
         let session_a = "fornx-346-concurrent-session-a";

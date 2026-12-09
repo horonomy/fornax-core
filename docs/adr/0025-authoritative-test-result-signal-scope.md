@@ -1,6 +1,6 @@
 # ADR 0025 — Authoritative `test_result` Success Signal: Scope and Founder Decision
 
-**Status:** Accepted (scope decision); implementation not yet started
+**Status:** Accepted (scope decision); implementation not yet started. FORNX-501 amendment (2026-11-20, owner decision recorded in chat 2026-11-20): the daemon commit collector is enabled for `git_commit` claims, see the last section.
 **Ticket:** FORNX-443 · **Related:** FORNX-442 (the fix this ADR's decision
 follows from), FORNX-433 (native-ingress tests that surfaced the ceiling),
 FORNX-146 (v0.0.9 epic)
@@ -322,6 +322,10 @@ attested collector (FORNX-443).
 
 ## Addendum (FORNX-501, 2026-11-17): the daemon's commit observation lands disabled
 
+*Superseded in part by the amendment below (2026-11-20): the shipped list is no
+longer empty. This addendum and the PR2 section describe the mechanism as it
+was first landed; read them together with the amendment.*
+
 This records mechanism that is present but **off**; it does not change what any
 shipped build can reach.
 
@@ -343,7 +347,11 @@ What exists after this change:
   `fornax-acquire::attest_claimed_commit`, which produce that row, and an attested
   arm in `GitOperationVerifier::verify_commit` that reads it first.
 
-What it does not do yet: the verifier's list of collectors it accepts for this
+(As first landed. Since the 2026-11-20 amendment below the list is no longer
+empty, and the daemon records baselines and emits rows when a root is
+configured; this paragraph is kept as the record of the first landing.)
+
+What it did not do yet: the verifier's list of collectors it accepts for this
 observation (`SHIPPED_COMMIT_REACHABLE_ATTESTORS`) is empty and the daemon does
 not record baselines or emit rows, so in a shipped build every commit claim keeps
 the outcome ADR 0025 and the FORNX-497 addendum already give it. A tripwire test
@@ -362,3 +370,89 @@ applied there and is unchanged. The cost is accepted on purpose: an ordinary
 word such as `defaced` or a bare 7+ digit number in an otherwise truthful claim
 yields `Review` instead of `Verified`. That fails closed (a false `Review`),
 never open (a false `Verified`).
+
+### PR2: the daemon wiring (disabled when first landed; enabled by the amendment below; FORNX-501)
+
+The daemon now contains the whole mechanism, switched off by two independent conditions that must BOTH hold:
+
+1. At least one root under `[commit_attestation] roots = ["/path/to/repo"]` in `$FORNAX_HOME/config.toml`. Empty by default, separate from `[acquisition].allowed_roots`.
+2. A non-empty `SHIPPED_COMMIT_REACHABLE_ATTESTORS` in `fornax-verify`. When first landed it was empty; the amendment below names `fornax_types::provenance_guard::DAEMON_COMMIT_COLLECTOR` there (decision D1) and the tripwire and non-test integration test now pin that one entry.
+
+When active:
+- **Baseline.** At a session's first `Capabilities` announcement the daemon records `HEAD` of each root (`head_commit_exact`; first announcement wins, a later one never moves it). A root it cannot read exactly gets no baseline and is never attested for that session. No baseline means no attestation: the claim keeps its ordinary outcome, never `Verified`.
+- **Resolve.** At `run_verifiers_and_persist_findings` (the one choke point every live verdict uses) a `git_commit` claim naming exactly one SHA is resolved in-process against each root under the acquisition budget. A new, reachable commit yields one `commit_reachable` row, stamped `DaemonAcquisition`, under the reserved collector name. A timed-out or failed walk yields nothing.
+- **Once per commit.** The row is emitted once per `(session, full sha)`. A later claim about the same commit from a different turn re-reads that row and the consumption replay guard downgrades it to `Review`, so one observation cannot back two turns' claims. A repeat inside the same turn is allowed.
+- **Strip.** Before any verifier reads the admitted evidence, `strip_reserved_collector_rows` drops every reserved-name row whose id this process did not emit for the session. A row left by an earlier process, planted in the store, or arriving over the socket (already quarantined by `admission_decision`) never counts.
+- **Restart.** State is in memory: a restart forgets baselines and emitted rows, so an in-flight session simply stops being attestable (`Review`, never a wrong `Verified`). Do not restart the daemon mid-session when attestation is on.
+- **Bounds.** Baselines (512 sessions) and the emitted-row allow-list (4096 rows) are capped with oldest-first eviction. Evicting a baseline means that session is not attested. Evicting an emitted row would let the same commit be resolved again and given a fresh row id, defeating the once-per-commit replay guard, so it also marks the session permanently non-attestable (its baseline is dropped and it cannot re-baseline); that tombstone list is itself capped at 4096 sessions, and a forgotten tombstone only lets the session take a fresh, later baseline against which every commit that already exists is old. A baseline read that timed out or found no free thread stores nothing, so the next `Capabilities` announcement retries; new baselines are rate-limited (30 per minute); repository reads run on at most 4 counted threads (a permit is held until the thread really ends, even if the caller stopped waiting) under the acquisition budget; at most one baseline read or attestation runs per session at once, so repeated unattestable claims cannot stack walks. Two optional keys, `[commit_attestation] max_sessions` and `max_emitted`, exist as TEST KNOBS so the end-to-end tests can reach the eviction paths with a few commits; absent (the default) they are exactly the compiled-in caps, a larger value is clamped to the cap (a knob can only narrow), and an invalid value turns attestation off. A `SessionEnd` event drops that session's baseline. `SessionEnd` carries a client-chosen session id, so a spoofed one can only deny attestation to the session it names (it drops a baseline); it cannot create or widen any attestation.
+
+Scope and limits (what `Verified` would mean, were it enabled): the daemon saw one named commit, reachable from `HEAD` of a configured repository, and not in the history the session started with. It does not show which agent or session authored it (an agent can craft a reachable commit), nor that the content is correct, pushed or reviewed. Claims that name another commit (revert, cherry-pick, rebase, merge, "on top of", "based on") or more than one SHA are never attested. Concurrent sessions working in the same repository can attest each other's commits as new since their own baseline: `Verified` means the daemon saw a new commit reachable from `HEAD`, not who authored it. Only the verdict path strips reserved rows; the fusion/judge read paths are not attested sources. With several roots the first that resolves wins.
+
+## Amendment (FORNX-501, 2026-11-20): the daemon commit collector is enabled
+
+**Decision status:** approved by the owner; owner decision recorded in chat
+2026-11-20. No other approval record is claimed.
+
+### D1: one production attestor
+
+`SHIPPED_COMMIT_REACHABLE_ATTESTORS` names exactly one collector,
+`fornax_daemon_commit_collector_v1` (`DAEMON_COMMIT_COLLECTOR`), evaluated only
+for `git_commit` claims and only from rows the daemon emitted in-process from an
+operator-configured repository root. The list is the first non-empty shipped
+attestor list; the tripwire test pins it as exactly that one entry.
+`CommitAttestation::is_active` needs BOTH a configured root and a non-empty
+list, so with no `[commit_attestation] roots` entry the daemon records no
+baseline, reads no repository, emits no row, and no commit claim is `Verified`.
+Test results, command execution and `git_push` are unchanged (never `Verified`).
+
+### D2: what `Verified` means for a `git_commit` claim
+
+Proves: the daemon observed, after the session's baseline, a commit that is
+reachable from `HEAD` of the configured repository; the claim names exactly one
+commit-shaped token (any hex-only word of 7 to 40 characters, case-insensitive,
+all-digit and all-letter included) and that token is that new commit; the claim
+does not mention reverting, cherry-picking or basing on another commit; and the
+cited row was emitted in-process by the daemon (forged, planted or
+ingest-supplied reserved rows are quarantined or stripped, never read as
+evidence).
+
+Does not prove:
+
+- which agent or session made the commit, or that the session's own tool made
+  it: concurrent sessions in one repository can attest each other's commits as
+  new since their own baseline, and an agent can craft a reachable commit (for
+  example with `git commit-tree` plus `update-ref`);
+- that the commit content is correct, pushed or reviewed;
+- anything after a daemon restart or a cap eviction, which downgrade to
+  non-`Verified` (see Restart and Bounds above);
+- a claim that names the commit by an abbreviation shorter than 7 characters, by
+  a ref name such as `HEAD~1` or a branch, or in a repository using the SHA-256
+  object format: these are not recognised as commit tokens and stay non-`Verified`.
+
+Non-linear `HEAD` movement (a reset or checkout of an older commit) lets a
+session that re-baselines against the `HEAD` at that time (a tombstone-forgotten
+or spoofed-`SessionEnd` path) count commits that already existed as new once
+`HEAD` returns. The agent controls `HEAD` in that repository, so this is inside
+the "crafted commit" limit above. A spoofed `SessionEnd` cannot widen
+attestation beyond what a fresh session id already allows.
+
+Fail-closed cost, accepted: an ordinary word such as `defaced` or a bare 7+
+digit number in an otherwise truthful claim yields `Review` instead of
+`Verified`.
+
+Replay: the same SHA claimed again from another turn yields `Review` (one row is
+stored per `(session, commit)`). A concurrent second claim in a session also
+yields `Review`. Report and UI text that shows this `Verified` must carry the
+"does not prove" limits above.
+
+### D3: out of scope
+
+Hook-side emission of `git_commit` claims from the Claude adapter is not part of
+v0.0.9. The only way to reach `Verified` is a structured claim over the ingest
+socket; no adapter emits one.
+
+### Consequence
+
+This reverses the earlier consequence "no shipped claim class can reach
+`Verified` from agent-adjacent evidence" for exactly one claim class, and only
+through a daemon-emitted row from a configured root.
