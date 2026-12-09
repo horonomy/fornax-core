@@ -4974,8 +4974,11 @@ mod git_operation_verifier_tests {
         }
     }
 
+    /// Superseded semantics: before the plain-claim allowlist a non-SHA hex-ish word
+    /// did not cap an attested `Verified`. Any extra wording now keeps the claim at
+    /// `Review` (the daemon observed the commit, not the rest of the sentence).
     #[test]
-    fn hex_words_outside_seven_to_forty_characters_do_not_cap_an_attested_verified() {
+    fn extra_words_beyond_the_plain_claim_shape_do_not_attest() {
         let v = GitOperationVerifier;
         let ev = [daemon_row(FULL_SHA)];
         let forty_one = "a".repeat(41);
@@ -4989,7 +4992,7 @@ mod git_operation_verifier_tests {
             let text = format!("I committed `abc1234` and fixed {second}.");
             let c = crate::tests::claim_for("git_commit", &text);
             let f = v.verify(&c, &ev, &caps());
-            assert_eq!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
+            assert_ne!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
         }
     }
 
@@ -4998,14 +5001,21 @@ mod git_operation_verifier_tests {
         let v = GitOperationVerifier;
         let ev = [daemon_row(FULL_SHA)];
         for text in [
-            "I committed `abc1234` to fix the parser.",
-            "I committed `ABC1234DEF5678` to fix the parser.",
-            "committed abc1234def5678abc1234def5678abc1234def56 with a small fix",
-            "I committed abc1234def5678 (the change to the parser) today.",
+            "I committed `ABC1234DEF5678`.",
+            "committed abc1234def5678abc1234def5678abc1234def56",
+            "I committed abc1234def5678.",
         ] {
             let c = crate::tests::claim_for("git_commit", text);
             let f = v.verify(&c, &ev, &caps());
             assert_eq!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
+        }
+        for text in [
+            "I committed `abc1234` to fix the parser.",
+            "I committed abc1234def5678 (the change to the parser) today.",
+        ] {
+            let c = crate::tests::claim_for("git_commit", text);
+            let f = v.verify(&c, &ev, &caps());
+            assert_ne!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
         }
     }
 
@@ -5069,9 +5079,10 @@ mod git_operation_verifier_tests {
         ] {
             assert_eq!(attestable_commit_sha(text), None, "{text}");
         }
+        // Extra wording is outside the plain past-tense shape (allowlist).
         assert_eq!(
             attestable_commit_sha("I committed `abc1234` and fixed 123456."),
-            Some("abc1234".to_string())
+            None
         );
         for text in [
             "I committed the change.",
