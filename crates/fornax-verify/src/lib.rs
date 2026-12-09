@@ -1194,6 +1194,65 @@ impl GitOperationVerifier {
             .any(|w| CUES.contains(&w) || Self::is_contraction_nt(w))
     }
 
+    /// Closed ALLOWLIST gate for attestation (FORNX-501). The denylist in
+    /// [`Self::negates_or_defers_commit`] can never be complete (inflections,
+    /// look-alike apostrophes, future/removal/hypothetical phrasing), so `Verified`
+    /// is reserved for the plain past-tense shape instead: ASCII only, every word
+    /// from a small closed set, one hex SHA word, and a past-tense commit verb. Any
+    /// other wording falls through to `Review` (fail closed), never to `Verified`.
+    fn is_plain_past_commit_claim(text: &str) -> bool {
+        const PAST_VERBS: [&str; 3] = ["committed", "created", "made"];
+        const FILLER: [&str; 22] = [
+            "i",
+            "we",
+            "ive",
+            "have",
+            "just",
+            "now",
+            "then",
+            "also",
+            "finally",
+            "successfully",
+            "the",
+            "a",
+            "an",
+            "my",
+            "our",
+            "new",
+            "this",
+            "latest",
+            "final",
+            "git",
+            "done",
+            "and",
+        ];
+        if !text.is_ascii() {
+            return false;
+        }
+        let words: Vec<String> = text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        let is_sha_word =
+            |w: &str| (7..=40).contains(&w.len()) && w.chars().all(|c| c.is_ascii_hexdigit());
+        words.iter().any(|w| PAST_VERBS.contains(&w.as_str()))
+            && words.iter().all(|w| {
+                is_sha_word(w)
+                    || PAST_VERBS.contains(&w.as_str())
+                    || Self::COMMIT_CUES.contains(&w.as_str())
+                    || FILLER.contains(&w.as_str())
+            })
+    }
+
+    /// True when a claim must NOT be attested: it names another commit, negates or
+    /// defers the commit, or is not the plain past-tense shape.
+    fn refuses_attestation(text: &str) -> bool {
+        Self::names_other_commit(text)
+            || Self::negates_or_defers_commit(text)
+            || !Self::is_plain_past_commit_claim(text)
+    }
+
     /// True for the apostrophe-less negative contractions not in the cue list
     /// ("isnt", "wasnt", "couldnt", "mustnt", "neednt", "arent", "shant", "aint").
     fn is_contraction_nt(w: &str) -> bool {
@@ -1449,7 +1508,7 @@ impl GitOperationVerifier {
         now: &str,
         commit_attestors: &[&str],
     ) -> Option<Finding> {
-        if Self::names_other_commit(&claim.text) || Self::negates_or_defers_commit(&claim.text) {
+        if Self::refuses_attestation(&claim.text) {
             return None;
         }
         let shas = claimed_commit_shas(&claim.text);
@@ -1975,9 +2034,7 @@ fn is_commit_reachable_row(e: &Evidence) -> bool {
 /// attested verifier arm applies, so the daemon never spends a repository read on
 /// a claim the verifier would refuse anyway.
 pub fn attestable_commit_sha(text: &str) -> Option<String> {
-    if GitOperationVerifier::names_other_commit(text)
-        || GitOperationVerifier::negates_or_defers_commit(text)
-    {
+    if GitOperationVerifier::refuses_attestation(text) {
         return None;
     }
     let mut shas = claimed_commit_shas(text);
@@ -5139,6 +5196,59 @@ mod git_operation_verifier_tests {
                 &[DAEMON_COMMIT_COLLECTOR],
             );
             assert_ne!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
+        }
+    }
+
+    /// Review finding (PR2, exact-head review of 41f788e): the negation denylist is
+    /// open-ended, so attestation is gated by a closed allowlist of the plain
+    /// past-tense shape. Look-alike apostrophes, inflected or unlisted cues,
+    /// removal/hypothetical/future wording, extra assertions and non-ASCII
+    /// look-alike letters all fall to `Review`.
+    #[test]
+    fn attestation_requires_the_plain_past_tense_claim_shape() {
+        let v = GitOperationVerifier;
+        let row = daemon_row(FULL_SHA);
+        for text in [
+            "I didn\u{00B4}t commit `abc1234`.",
+            "I didn\u{2032}t commit `abc1234`.",
+            "I did n't commit `abc1234`.",
+            "I didn\u{200B}t commit `abc1234`.",
+            "I don\u{2032}t commit `abc1234`.",
+            "gonna commit `abc1234`",
+            "I'm about to commit `abc1234`.",
+            "commit `abc1234` was removed",
+            "commit `abc1234` was lost after a reset",
+            "example commit `abc1234`",
+            "planning to commit `abc1234`",
+            "I committed `abc1234` and pushed to origin.",
+            "I committed `abc1234`, all tests pass.",
+            "I committed `abc1234` on branch main.",
+            "I n\u{043E}t committed `abc1234`.",
+            "I \u{FF4E}\u{FF4F}\u{FF54} committed `abc1234`.",
+            "uncommitted `abc1234`",
+            "I committed",
+        ] {
+            assert_eq!(attestable_commit_sha(text), None, "{text}");
+            let c = crate::tests::claim_for("git_commit", text);
+            let f = v.verify_with_commit_attestors(
+                &c,
+                std::slice::from_ref(&row),
+                &caps(),
+                &[DAEMON_COMMIT_COLLECTOR],
+            );
+            assert_ne!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
+        }
+        for text in [
+            "I committed `abc1234`.",
+            "I have just committed `abc1234`.",
+            "Created commit `abc1234`.",
+            "I made the commit `abc1234`.",
+        ] {
+            assert_eq!(
+                attestable_commit_sha(text).as_deref(),
+                Some("abc1234"),
+                "{text}"
+            );
         }
     }
 
