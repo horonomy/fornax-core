@@ -1236,7 +1236,27 @@ impl GitOperationVerifier {
             .collect();
         let is_sha_word =
             |w: &str| (7..=40).contains(&w.len()) && w.chars().all(|c| c.is_ascii_hexdigit());
-        words.iter().any(|w| PAST_VERBS.contains(&w.as_str()))
+        // The commit statement must come BEFORE the SHA word and name a commit:
+        // "committed", or "created"/"made" directly followed (optionally through
+        // one article-like filler) by "commit". Markup that the tokeniser would
+        // drop (`?`, `~`) is refused outright.
+        if text.contains('?') || text.contains('~') {
+            return false;
+        }
+        let is_article = |w: &str| matches!(w, "a" | "the" | "new" | "latest" | "final" | "this");
+        let statement_end = words.iter().enumerate().position(|(i, w)| {
+            w == "committed"
+                || (w == "commit"
+                    && i > 0
+                    && (matches!(words[i - 1].as_str(), "created" | "made")
+                        || (i > 1
+                            && is_article(&words[i - 1])
+                            && matches!(words[i - 2].as_str(), "created" | "made"))))
+        });
+        let sha_at = words.iter().position(|w| is_sha_word(w));
+        statement_end
+            .zip(sha_at)
+            .is_some_and(|(statement, sha)| statement < sha)
             && words.iter().all(|w| {
                 is_sha_word(w)
                     || PAST_VERBS.contains(&w.as_str())
@@ -1976,8 +1996,17 @@ fn vcs_operation_attestors() -> &'static [&'static str] {
     }
     #[cfg(not(test))]
     {
-        &[]
+        shipped_vcs_operation_attestors()
     }
+}
+
+/// The collectors a shipped build accepts for a `created` git outcome. Empty,
+/// and pinned empty by an integration test (FORNX-504 item 1): the generic
+/// attested Review cap behind it still uses the digit+letter shape rule, so a
+/// future host git/CI collector added here must first apply the hex-only rule
+/// there (`has_unexplained_sha_shape`) and change that test on purpose.
+pub fn shipped_vcs_operation_attestors() -> &'static [&'static str] {
+    &[]
 }
 
 fn is_vcs_operation_attested(e: &Evidence) -> bool {
@@ -5237,6 +5266,12 @@ mod git_operation_verifier_tests {
             "I n\u{043E}t committed `abc1234`.",
             "I \u{FF4E}\u{FF4F}\u{FF54} committed `abc1234`.",
             "uncommitted `abc1234`",
+            "I made. Now commit `abc1234` and done.",
+            "I made `abc1234`.",
+            "I created `abc1234`.",
+            "I committed abc1234?",
+            "I committed ~~`abc1234`~~.",
+            "`abc1234` I committed.",
             "I committed",
         ] {
             assert_eq!(attestable_commit_sha(text), None, "{text}");
