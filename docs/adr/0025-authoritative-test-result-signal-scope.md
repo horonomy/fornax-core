@@ -440,6 +440,17 @@ Fail-closed cost, accepted: an ordinary word such as `defaced` or a bare 7+
 digit number in an otherwise truthful claim yields `Review` instead of
 `Verified`.
 
+Wording gate (FORNX-501 review, 2026-12-09; tightened FORNX-504): a denylist of
+negation and deferral cues can never be complete (look-alike apostrophes,
+inflections, removal or hypothetical phrasing), so `Verified` is reserved for a
+closed plain past-tense shape instead. The claim text must be ASCII, contain no
+`?` or `~`, use only words from a small closed set (first-person and filler
+words, `commit`/`committed`/`created`/`made`, `sha`/`hash`, and one 7 to 40
+character hex word), and state the commit (`committed`, or `created`/`made` plus
+`commit`) before the SHA word. Anything else stays `Review`. Accepted false
+`Review` cases: contractions such as `I've committed`, extra wording such as
+`to main` or `with a small fix`, non-ASCII text. The gate never raises a verdict.
+
 Replay: the same SHA claimed again from another turn yields `Review` (one row is
 stored per `(session, commit)`). A concurrent second claim in a session also
 yields `Review`. Report and UI text that shows this `Verified` must carry the
