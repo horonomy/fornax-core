@@ -142,7 +142,14 @@ struct RunResult {
     persisted_in_session: usize,
     unexpected_persisted: usize,
     duplicate_ids: usize,
+    /// Largest latency among late events that a grace-window check observed.
     late_max_ms: f64,
+    /// Late events first seen only at the final reconciliation (latency >= timeout + grace, not in late_max_ms).
+    late_found_only_at_reconciliation: usize,
+    /// Failed reads of the store by the harness itself (a broken reader, not a daemon loss).
+    read_errors: u64,
+    /// Wall time up to the last submission/commit check; throughput uses this, not the grace wait.
+    submission_wall_clock_ms: u128,
     p50_ms: f64,
     p90_ms: f64,
     p99_ms: f64,
@@ -211,17 +218,27 @@ struct Reader {
     store: Option<std::sync::Arc<Store>>,
     mode: PollMode,
     session_id: String,
+    /// Reads that failed (not "row absent"): a broken reader must not pass for a lossy daemon.
+    read_errors: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Reader {
-    async fn open(home: &Path, mode: PollMode, session_id: &str) -> anyhow::Result<Self> {
+    /// `connections` is sized by the caller to the number of concurrent pollers so that
+    /// waiting for a pooled connection never lands in the measured commit latency.
+    async fn open(
+        home: &Path,
+        mode: PollMode,
+        session_id: &str,
+        connections: u32,
+    ) -> anyhow::Result<Self> {
         let opts = SqliteConnectOptions::new()
             .filename(db_path(home))
             .read_only(true)
             .create_if_missing(false)
             .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePoolOptions::new()
-            .max_connections(4)
+            .max_connections(connections.clamp(4, 256))
+            .acquire_timeout(Duration::from_secs(60))
             .connect_with(opts)
             .await?;
         let store = if mode == PollMode::FullScan {
@@ -234,6 +251,7 @@ impl Reader {
             store,
             mode,
             session_id: session_id.to_string(),
+            read_errors: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
     }
 
@@ -241,12 +259,18 @@ impl Reader {
     async fn is_durable(&self, id: Uuid) -> bool {
         match self.mode {
             PollMode::ById => {
-                sqlx::query_scalar::<_, i64>("SELECT 1 FROM agent_events WHERE id = ?1")
+                match sqlx::query_scalar::<_, i64>("SELECT 1 FROM agent_events WHERE id = ?1")
                     .bind(id.to_string())
                     .fetch_optional(&self.pool)
                     .await
-                    .map(|row| row.is_some())
-                    .unwrap_or(false)
+                {
+                    Ok(row) => row.is_some(),
+                    Err(_) => {
+                        self.read_errors
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        false
+                    }
+                }
             }
             PollMode::FullScan => match &self.store {
                 Some(store) => store
@@ -380,7 +404,19 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let session_id = format!("fornx211-harness-{}", Uuid::new_v4().simple());
-    let reader = Reader::open(&args.fornax_home, args.poll_mode, &session_id).await?;
+    // Fail before a long run, not after it: the output and ledger directories must exist.
+    for path in std::iter::once(&args.out).chain(args.ledger.iter()) {
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        anyhow::ensure!(dir.is_dir(), "output directory {:?} does not exist", dir);
+    }
+    let pollers = match args.profile {
+        Profile::Burst => args.burst_size as u32,
+        _ => 4,
+    };
+    let reader = Reader::open(&args.fornax_home, args.poll_mode, &session_id, pollers).await?;
     let db_bytes_before = file_len(&db_path(&args.fornax_home));
     let wal_path = args.fornax_home.join("fornax.db-wal");
 
@@ -467,6 +503,8 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    let submission_wall_clock_ms = wall_start.elapsed().as_millis();
+
     // Grace window: keep looking for budget misses; they are late, not lost, if found.
     let mut found_in_grace: HashMap<Uuid, f64> = HashMap::new();
     let grace_deadline = Instant::now() + Duration::from_millis(args.grace_ms);
@@ -483,7 +521,15 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Final reconciliation by identity, not by count.
-    let (persisted, duplicate_ids) = reader.persisted_ids().await?;
+    let mut reconciled = reader.persisted_ids().await;
+    for _ in 0..2 {
+        if reconciled.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        reconciled = reader.persisted_ids().await;
+    }
+    let (persisted, duplicate_ids) = reconciled?;
     let submitted_set: HashSet<Uuid> = submitted_ids.iter().copied().collect();
     let unexpected_persisted = persisted.difference(&submitted_set).count();
     let resolved = resolve_misses(&misses, &found_in_grace, &persisted);
@@ -502,7 +548,60 @@ async fn main() -> anyhow::Result<()> {
             }
         })
         .fold(0.0_f64, f64::max);
+    let late_found_only_at_reconciliation = resolved
+        .iter()
+        .filter(|(_, o)| matches!(o, Outcome::Late(None)))
+        .count();
     let submit_errors = submit_error_ids.len();
+
+    let wall_clock_ms = wall_start.elapsed().as_millis();
+    let mut latencies_ms: Vec<f64> = within.iter().map(|(_, ms)| *ms).collect();
+    latencies_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
+    let wal_after = file_len(&wal_path);
+    let result = RunResult {
+        profile: format!("{:?}", args.profile).to_lowercase(),
+        poll_mode: match args.poll_mode {
+            PollMode::ById => "by-id",
+            PollMode::FullScan => "full-scan",
+        }
+        .to_string(),
+        requested_count: args.count,
+        submitted: submitted_ids.len(),
+        committed: within.len(),
+        committed_within_budget: within.len(),
+        late_committed,
+        lost,
+        submit_errors,
+        budget_events_lost_or_late: late_committed + lost + submit_errors,
+        persisted_in_session: persisted.len(),
+        unexpected_persisted,
+        duplicate_ids,
+        late_max_ms,
+        late_found_only_at_reconciliation,
+        read_errors: reader
+            .read_errors
+            .load(std::sync::atomic::Ordering::Relaxed),
+        submission_wall_clock_ms,
+        p50_ms: percentile(&latencies_ms, 50.0),
+        p90_ms: percentile(&latencies_ms, 90.0),
+        p99_ms: percentile(&latencies_ms, 99.0),
+        max_ms: latencies_ms.last().copied().unwrap_or(0.0),
+        throughput_events_per_sec: if submission_wall_clock_ms > 0 {
+            (submitted_ids.len() as f64) / (submission_wall_clock_ms as f64 / 1000.0)
+        } else {
+            0.0
+        },
+        wall_clock_ms,
+        db_bytes_before,
+        db_bytes_after: file_len(&db_path(&args.fornax_home)),
+        wal_bytes_after: wal_after,
+        wal_bytes_max_sampled: wal_max.max(wal_after),
+        windows,
+    };
+
+    std::fs::write(&args.out, serde_json::to_string_pretty(&result)?)?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
 
     if let Some(path) = &args.ledger {
         use std::io::Write;
@@ -534,46 +633,6 @@ async fn main() -> anyhow::Result<()> {
         }
         f.flush()?;
     }
-
-    let wall_clock_ms = wall_start.elapsed().as_millis();
-    let mut latencies_ms: Vec<f64> = within.iter().map(|(_, ms)| *ms).collect();
-    latencies_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-
-    let wal_after = file_len(&wal_path);
-    let result = RunResult {
-        profile: format!("{:?}", args.profile).to_lowercase(),
-        poll_mode: format!("{:?}", args.poll_mode),
-        requested_count: args.count,
-        submitted: submitted_ids.len(),
-        committed: within.len(),
-        committed_within_budget: within.len(),
-        late_committed,
-        lost,
-        submit_errors,
-        budget_events_lost_or_late: late_committed + lost + submit_errors,
-        persisted_in_session: persisted.len(),
-        unexpected_persisted,
-        duplicate_ids,
-        late_max_ms,
-        p50_ms: percentile(&latencies_ms, 50.0),
-        p90_ms: percentile(&latencies_ms, 90.0),
-        p99_ms: percentile(&latencies_ms, 99.0),
-        max_ms: latencies_ms.last().copied().unwrap_or(0.0),
-        throughput_events_per_sec: if wall_clock_ms > 0 {
-            (submitted_ids.len() as f64) / (wall_clock_ms as f64 / 1000.0)
-        } else {
-            0.0
-        },
-        wall_clock_ms,
-        db_bytes_before,
-        db_bytes_after: file_len(&db_path(&args.fornax_home)),
-        wal_bytes_after: wal_after,
-        wal_bytes_max_sampled: wal_max.max(wal_after),
-        windows,
-    };
-
-    std::fs::write(&args.out, serde_json::to_string_pretty(&result)?)?;
-    println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
 
@@ -654,7 +713,9 @@ mod tests {
         let home = temp_home("late-lost");
         let store = std::sync::Arc::new(Store::open(db_path(&home)).await.unwrap());
         let session = "fornx262-test-session";
-        let reader = Reader::open(&home, PollMode::ById, session).await.unwrap();
+        let reader = Reader::open(&home, PollMode::ById, session, 4)
+            .await
+            .unwrap();
 
         let on_time = event_in(session);
         let late = event_in(session);
@@ -713,13 +774,57 @@ mod tests {
         let session = "fornx262-modes";
         let ev = event_in(session);
         store.insert_event(&ev).await.unwrap();
-        let by_id = Reader::open(&home, PollMode::ById, session).await.unwrap();
-        let scan = Reader::open(&home, PollMode::FullScan, session)
+        let by_id = Reader::open(&home, PollMode::ById, session, 4)
+            .await
+            .unwrap();
+        let scan = Reader::open(&home, PollMode::FullScan, session, 4)
             .await
             .unwrap();
         assert!(by_id.is_durable(ev.id).await && scan.is_durable(ev.id).await);
         let missing = Uuid::new_v4();
         assert!(!by_id.is_durable(missing).await && !scan.is_durable(missing).await);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A reader that cannot read must say so; it never reports an event durable.
+    #[tokio::test]
+    async fn read_failures_are_counted_and_never_mean_committed() {
+        let home = temp_home("read-errors");
+        let store = Store::open(db_path(&home)).await.unwrap();
+        let session = "fornx262-read-errors";
+        let ev = event_in(session);
+        store.insert_event(&ev).await.unwrap();
+        let reader = Reader::open(&home, PollMode::ById, session, 4)
+            .await
+            .unwrap();
+        assert!(reader.is_durable(ev.id).await);
+        assert_eq!(
+            reader
+                .read_errors
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // Break the read path from a writable connection: the table disappears.
+        let writer = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(db_path(&home)))
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE agent_events RENAME TO agent_events_gone")
+            .execute(&writer)
+            .await
+            .unwrap();
+        assert!(
+            !reader.is_durable(ev.id).await,
+            "a failed read is never 'committed'"
+        );
+        assert!(
+            reader
+                .read_errors
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1
+        );
         std::fs::remove_dir_all(&home).ok();
     }
 }
