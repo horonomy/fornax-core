@@ -520,9 +520,19 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(4317);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     tracing::info!(port, "fornax localhost dashboard listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // FORNX-262: the ingest listener is the daemon's reason to exist. If it
+    // ends (a bind failure such as an over-long socket path, or any fatal
+    // listener error) the HTTP side must not keep running as if healthy:
+    // hooks would silently lose every event. Exit non-zero so a supervisor
+    // restarts the daemon and the failure is visible.
+    let mut uds_task = uds_task;
+    let ingest_ended = {
+        let serve = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
+        tokio::select! {
+            served = serve => { served?; false }
+            _ = &mut uds_task => true,
+        }
+    };
 
     // FORNX-12: on a clean shutdown (SIGTERM/Ctrl-C), stop accepting new UDS
     // connections and reclaim both filesystem artifacts so the next start
@@ -536,6 +546,9 @@ async fn main() -> anyhow::Result<()> {
     codex_watch_task.abort();
     let _ = std::fs::remove_file(&sock_path);
     let _ = std::fs::remove_file(&pid_path);
+    if ingest_ended {
+        anyhow::bail!("UDS ingest server exited; stopping so a supervisor can restart the daemon");
+    }
     tracing::info!("fornaxd stopped");
     Ok(())
 }
@@ -659,7 +672,18 @@ async fn run_uds_server(sock_path: &PathBuf, state: AppState) -> anyhow::Result<
                     .expect("AppState::inflight is never closed for the process lifetime")
             }
         };
-        let (stream, _addr) = listener.accept().await?;
+        let (stream, _addr) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                // A transient accept failure (fd exhaustion, an aborted
+                // connection) must not end ingest for the life of the
+                // process: log, release the permit, back off briefly, retry.
+                tracing::warn!(error = %e, "UDS accept failed; retrying");
+                drop(permit);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         // Ticket order equals accept order exactly: the accept loop is
         // single-threaded (one `accept()` in flight at a time), so handing
         // out ticket N to the Nth accepted connection, in this same loop,
