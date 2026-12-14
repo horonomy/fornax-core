@@ -717,14 +717,29 @@ struct AcceptPolicy {
     /// Consecutive failures after which ingest is declared dead.
     max_consecutive: u32,
     backoff: Duration,
+    /// Descriptor exhaustion (`EMFILE`/`ENFILE`) is a resource condition that
+    /// clears when connections close, and a flood of local connections can
+    /// cause it: exiting on it would turn that flood into daemon restarts.
+    /// It backs off exponentially up to `exhaustion_backoff_cap` and only ends
+    /// ingest after this many consecutive failures.
+    max_consecutive_exhaustion: u32,
+    exhaustion_backoff_cap: Duration,
 }
 
 impl AcceptPolicy {
-    /// 50 failures at 100 ms back-off: about 5 s of persistent failure.
+    /// Other errors: 50 failures at 100 ms is about 5 s. Descriptor
+    /// exhaustion: 120 failures backing off to 5 s is about 10 minutes.
     const DEFAULT: Self = Self {
         max_consecutive: 50,
         backoff: Duration::from_millis(100),
+        max_consecutive_exhaustion: 120,
+        exhaustion_backoff_cap: Duration::from_secs(5),
     };
+}
+
+/// `EMFILE` (24) and `ENFILE` (23) have the same numbers on Linux and macOS.
+fn is_fd_exhaustion(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(23) | Some(24))
 }
 
 /// The accept loop, with `accept` injected so a test can fail it on demand.
@@ -780,13 +795,28 @@ where
                     .max_consecutive_accept_errors
                     .fetch_max(u64::from(consecutive), Ordering::Relaxed);
                 drop(permit);
-                if consecutive >= policy.max_consecutive {
+                let exhausted = is_fd_exhaustion(&e);
+                let limit = if exhausted {
+                    policy.max_consecutive_exhaustion
+                } else {
+                    policy.max_consecutive
+                };
+                if consecutive >= limit {
                     anyhow::bail!(
                         "UDS accept failed {consecutive} consecutive times, last error: {e}"
                     );
                 }
-                tracing::warn!(error = %e, consecutive, "UDS accept failed; retrying");
-                tokio::time::sleep(policy.backoff).await;
+                tracing::warn!(error = %e, consecutive, exhausted, "UDS accept failed; retrying");
+                let wait = if exhausted {
+                    let doublings = consecutive.saturating_sub(1).min(16);
+                    policy
+                        .backoff
+                        .saturating_mul(1u32 << doublings)
+                        .min(policy.exhaustion_backoff_cap)
+                } else {
+                    policy.backoff
+                };
+                tokio::time::sleep(wait).await;
                 continue;
             }
         };
@@ -4518,6 +4548,8 @@ mod tests {
         AcceptPolicy {
             max_consecutive,
             backoff: Duration::from_millis(1),
+            max_consecutive_exhaustion: max_consecutive * 4,
+            exhaustion_backoff_cap: Duration::from_millis(4),
         }
     }
 
@@ -4536,6 +4568,29 @@ mod tests {
         assert_eq!(counters["accept_errors"], 3);
         assert_eq!(counters["max_consecutive_accept_errors"], 3);
         assert_eq!(counters["connections_accepted"], 0);
+    }
+
+    #[tokio::test]
+    async fn descriptor_exhaustion_is_retried_longer_than_other_accept_errors() {
+        let state = test_state().await;
+        // EMFILE (24): fatal only after 4x the ordinary streak (12 here), not 3.
+        let result = accept_loop(
+            || async { Err(std::io::Error::from_raw_os_error(24)) },
+            state.clone(),
+            fast_policy(3),
+        )
+        .await;
+        let err = result.expect_err("exhaustion that never clears must still end ingest");
+        assert!(err.to_string().contains("12 consecutive"), "{err}");
+        assert_eq!(state.ingest.snapshot()["accept_errors"], 12);
+    }
+
+    #[test]
+    fn exhaustion_classification_matches_emfile_and_enfile_only() {
+        assert!(is_fd_exhaustion(&std::io::Error::from_raw_os_error(24)));
+        assert!(is_fd_exhaustion(&std::io::Error::from_raw_os_error(23)));
+        assert!(!is_fd_exhaustion(&std::io::Error::from_raw_os_error(9))); // EBADF
+        assert!(!is_fd_exhaustion(&std::io::Error::other("x")));
     }
 
     #[tokio::test]
