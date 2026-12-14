@@ -842,9 +842,11 @@ mod tests {
     use super::*;
 
     fn temp_home(tag: &str) -> PathBuf {
+        // Short on purpose: a Unix socket path must stay under SUN_LEN (104 on macOS).
         let p = std::env::temp_dir().join(format!(
-            "fnx-harness-test-{tag}-{}",
-            Uuid::new_v4().simple()
+            "fx-{}-{}",
+            &tag[..tag.len().min(6)],
+            &Uuid::new_v4().simple().to_string()[..8]
         ));
         std::fs::create_dir_all(&p).unwrap();
         p
