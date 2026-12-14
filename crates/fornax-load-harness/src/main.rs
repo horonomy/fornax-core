@@ -66,7 +66,7 @@ struct Args {
     count: usize,
 
     /// For burst profile: events submitted concurrently per burst.
-    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(usize).range(1..))]
+    #[arg(long, default_value_t = 50, value_parser = parse_positive)]
     burst_size: usize,
 
     /// Max time to wait for a single event's durable commit before counting
@@ -104,6 +104,14 @@ struct Args {
     /// Where to write the JSON result.
     #[arg(long)]
     out: PathBuf,
+}
+
+/// A burst of zero would never make progress.
+fn parse_positive(raw: &str) -> Result<usize, String> {
+    match raw.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(format!("{raw:?} is not a whole number of at least 1")),
+    }
 }
 
 #[derive(clap::ValueEnum, Clone, Debug)]
