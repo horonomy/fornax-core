@@ -26,6 +26,7 @@ pub mod extension;
 pub mod graph;
 pub mod host_adapter_manifest;
 pub mod host_event;
+pub mod ingest_client;
 pub use host_adapter_manifest::{
     decode_host_adapter_manifest, HostAdapterManifest, HostManifestRejection,
     MAX_HOST_ADAPTER_MANIFEST_BYTES,
