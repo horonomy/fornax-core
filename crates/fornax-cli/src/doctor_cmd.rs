@@ -59,6 +59,9 @@ pub struct Inputs<'a> {
     /// `CODEX_HOME`). Set, the Codex rows are replaced by this one gap rather
     /// than read from a path that depends on the working directory.
     pub codex_home_error: Option<String>,
+    /// FORNX-509: events a hook gave up on while the daemon was running
+    /// (`$FORNAX_HOME/ingest-drops.jsonl`). `None` when there is no trace.
+    pub ingest_drops: Option<fornax_types::ingest_client::DropSummary>,
 }
 
 fn script_is_runnable(p: &Path) -> bool {
@@ -96,6 +99,38 @@ pub fn checks(i: &Inputs) -> Vec<Check> {
             ),
         )
     });
+
+    // FORNX-509: only present when a hook actually gave up on an event.
+    if let Some(d) = &i.ingest_drops {
+        let recent = chrono::DateTime::parse_from_rfc3339(&d.last_ts)
+            .map(|t| chrono::Utc::now().signed_duration_since(t) < chrono::Duration::hours(24))
+            .unwrap_or(true);
+        let cap = if d.capped {
+            " (the trace file is full: later drops are not recorded)"
+        } else {
+            ""
+        };
+        out.push(Check::new(
+            !recent,
+            "ingest drops",
+            if recent {
+                format!(
+                    "{} event batch(es) were dropped by a hook while the daemon was running; \
+                     last {} ({}){cap} -- more hook processes connected at once than the \
+                     daemon's socket backlog holds; see {}",
+                    d.count,
+                    d.last_ts,
+                    d.last_reason,
+                    i.fornax_home.join("ingest-drops.jsonl").display()
+                )
+            } else {
+                format!(
+                    "{} historical drop(s), none in the last 24 h (last {} {}){cap}",
+                    d.count, d.last_ts, d.last_reason
+                )
+            },
+        ));
+    }
 
     use crate::codex_adapter::{notify_state_at, NotifyState};
     use crate::codex_watch_marker::{capture_state, Capture};
@@ -408,6 +443,7 @@ pub async fn report(fornax_home: &Path) -> String {
         codex_home_error: crate::codex_adapter::ensure_codex_home_usable()
             .err()
             .map(|e| e.to_string()),
+        ingest_drops: fornax_types::ingest_client::summarize_drops(fornax_home),
     };
     render(&checks(&inputs))
 }
@@ -497,6 +533,7 @@ mod tests {
                 autostart_file: self.autostart,
                 claude_activity: self.activity,
                 codex_home_error: None,
+                ingest_drops: fornax_types::ingest_client::summarize_drops(&self.d),
             })
         }
         fn text(&self) -> String {
@@ -888,5 +925,66 @@ mod tests {
         let t = w.text();
         assert!(t.contains("[!!] claude code wiring"), "{t}");
         assert!(t.contains("not safe to run"), "{t}");
+    }
+
+    // ---- FORNX-509: ingest drop trace ------------------------------------
+
+    fn write_drop(w: &World, ts: &str, reason: &str) {
+        let line = serde_json::json!({
+            "ts": ts, "hook": "fornax-hook-claude", "reason": reason,
+            "attempts": 6, "elapsed_ms": 150, "messages": 1,
+        });
+        let mut body = std::fs::read_to_string(w.d.join("ingest-drops.jsonl")).unwrap_or_default();
+        body.push_str(&format!("{line}\n"));
+        std::fs::write(w.d.join("ingest-drops.jsonl"), body).unwrap();
+    }
+
+    fn drops_check(w: &World) -> Option<Check> {
+        w.run().into_iter().find(|c| c.name == "ingest drops")
+    }
+
+    #[test]
+    fn no_drop_trace_adds_no_row() {
+        let w = World::new("drops-none");
+        assert!(drops_check(&w).is_none());
+    }
+
+    #[test]
+    fn a_recent_drop_is_a_gap_naming_the_count_and_reason() {
+        let w = World::new("drops-recent");
+        let now = chrono::Utc::now().to_rfc3339();
+        write_drop(&w, &now, "refused_after_retry");
+        write_drop(&w, &now, "write_timeout");
+        let c = drops_check(&w).expect("row");
+        assert_eq!(c.status, Status::Gap);
+        assert!(c.detail.contains("2 event batch"), "{}", c.detail);
+        assert!(c.detail.contains("write_timeout"), "{}", c.detail);
+    }
+
+    #[test]
+    fn an_old_drop_is_ok_and_marked_historical() {
+        let w = World::new("drops-old");
+        let old = (chrono::Utc::now() - chrono::Duration::days(3)).to_rfc3339();
+        write_drop(&w, &old, "refused_after_retry");
+        let c = drops_check(&w).expect("row");
+        assert_eq!(c.status, Status::Ok);
+        assert!(c.detail.contains("historical"), "{}", c.detail);
+    }
+
+    #[test]
+    fn a_full_trace_file_says_later_drops_are_not_recorded() {
+        let w = World::new("drops-capped");
+        let now = chrono::Utc::now().to_rfc3339();
+        write_drop(&w, &now, "refused_after_retry");
+        let path = w.d.join("ingest-drops.jsonl");
+        let mut body = std::fs::read_to_string(&path).unwrap();
+        while (body.len() as u64) < fornax_types::ingest_client::DROP_FILE_CAP_BYTES {
+            body.push_str(&format!(
+                "{{\"ts\":\"{now}\",\"reason\":\"refused_after_retry\"}}\n"
+            ));
+        }
+        std::fs::write(&path, body).unwrap();
+        let c = drops_check(&w).expect("row");
+        assert!(c.detail.contains("trace file is full"), "{}", c.detail);
     }
 }
