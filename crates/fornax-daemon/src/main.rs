@@ -127,6 +127,10 @@ struct IngestCounters {
     connections_accepted: AtomicU64,
     events_inserted: AtomicU64,
     events_duplicate: AtomicU64,
+    /// Ingest lines the daemon admitted but could not store as an event (malformed or failed
+    /// processing); each is kept in `ingest_quarantine`. Counts every message type, so submitted
+    /// events <= inserted + duplicate + this.
+    lines_quarantined: AtomicU64,
     accept_errors: AtomicU64,
     max_consecutive_accept_errors: AtomicU64,
     inflight_saturations: AtomicU64,
@@ -139,6 +143,7 @@ impl IngestCounters {
             connections_accepted: AtomicU64::new(0),
             events_inserted: AtomicU64::new(0),
             events_duplicate: AtomicU64::new(0),
+            lines_quarantined: AtomicU64::new(0),
             accept_errors: AtomicU64::new(0),
             max_consecutive_accept_errors: AtomicU64::new(0),
             inflight_saturations: AtomicU64::new(0),
@@ -152,6 +157,7 @@ impl IngestCounters {
             "connections_accepted": get(&self.connections_accepted),
             "events_inserted": get(&self.events_inserted),
             "events_duplicate": get(&self.events_duplicate),
+            "lines_quarantined": get(&self.lines_quarantined),
             "accept_errors": get(&self.accept_errors),
             "max_consecutive_accept_errors": get(&self.max_consecutive_accept_errors),
             "inflight_saturations": get(&self.inflight_saturations),
@@ -737,9 +743,10 @@ impl AcceptPolicy {
     };
 }
 
-/// `EMFILE` (24) and `ENFILE` (23) have the same numbers on Linux and macOS.
+/// `EMFILE` (24), `ENFILE` (23) and `ENOMEM` (12) have the same numbers on Linux and macOS.
 fn is_fd_exhaustion(e: &std::io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(23) | Some(24))
+    // 12 is ENOMEM (same on Linux and macOS): memory exhaustion clears like descriptor exhaustion.
+    matches!(e.raw_os_error(), Some(12) | Some(23) | Some(24))
 }
 
 /// The accept loop, with `accept` injected so a test can fail it on demand.
@@ -1149,6 +1156,10 @@ async fn process_line(state: &AppState, line: &str, session_hint: &mut Option<St
         Ok(m) => m,
         Err(e) => {
             tracing::warn!(error = %e, "dropping malformed ingest line");
+            state
+                .ingest
+                .lines_quarantined
+                .fetch_add(1, Ordering::Relaxed);
             // FORNX-212: a malformed line is still possibly-real evidence
             // (e.g. a schema-mismatched adapter, not necessarily garbage) —
             // record it durably rather than letting the warn! be the only
@@ -1171,6 +1182,10 @@ async fn process_line(state: &AppState, line: &str, session_hint: &mut Option<St
     };
     if let Err(e) = handle_message(state, msg, session_hint).await {
         tracing::warn!(error = %e, "failed to process ingest message");
+        state
+            .ingest
+            .lines_quarantined
+            .fetch_add(1, Ordering::Relaxed);
         // HORO-1712 (security-review follow-up on the id-collision fix):
         // `IdCollision` is the one `handle_message` error that can fire on
         // a *complete, well-formed* Event/Evidence message whose own
@@ -4589,6 +4604,7 @@ mod tests {
     fn exhaustion_classification_matches_emfile_and_enfile_only() {
         assert!(is_fd_exhaustion(&std::io::Error::from_raw_os_error(24)));
         assert!(is_fd_exhaustion(&std::io::Error::from_raw_os_error(23)));
+        assert!(is_fd_exhaustion(&std::io::Error::from_raw_os_error(12))); // ENOMEM
         assert!(!is_fd_exhaustion(&std::io::Error::from_raw_os_error(9))); // EBADF
         assert!(!is_fd_exhaustion(&std::io::Error::other("x")));
     }
@@ -4676,6 +4692,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_line_that_cannot_be_stored_is_counted_as_quarantined() {
+        let state = test_state().await;
+        let mut hint = None;
+        process_line(&state, "this is not json", &mut hint).await;
+        assert_eq!(state.ingest.snapshot()["lines_quarantined"], 1);
+        // a well-formed event is not
+        let event = AgentEvent {
+            id: Uuid::new_v4(),
+            session_id: "fornx-509-quarantine".to_string(),
+            provider: Provider::ClaudeCode,
+            kind: EventKind::PreToolUse,
+            observed_at: "2026-12-14T00:00:00Z".to_string(),
+            tool_name: Some("Bash".to_string()),
+            tool_input: Some(serde_json::json!({"command": "true"})),
+            tool_response: None,
+            raw: serde_json::json!({}),
+        };
+        let line = serde_json::to_string(&IngestMessage::Event(event)).unwrap();
+        process_line(&state, &line, &mut hint).await;
+        let counters = state.ingest.snapshot();
+        assert_eq!(counters["lines_quarantined"], 1);
+        assert_eq!(counters["events_inserted"], 1);
+    }
+
+    #[tokio::test]
     async fn api_status_carries_the_ingest_block_in_every_branch() {
         let state = test_state().await;
         for session in [
@@ -4691,6 +4732,7 @@ mod tests {
                 "connections_accepted",
                 "events_inserted",
                 "events_duplicate",
+                "lines_quarantined",
                 "accept_errors",
                 "max_consecutive_accept_errors",
                 "inflight_saturations",
