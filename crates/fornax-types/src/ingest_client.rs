@@ -169,22 +169,32 @@ where
         }
     };
 
-    let remaining = TOTAL_DEADLINE.saturating_sub(start.elapsed());
-    let result = if remaining.is_zero() {
-        SendResult::DroppedWriteTimeout
-    } else {
+    // `set_write_timeout` bounds ONE write call, and a stalled peer that reads a little can make
+    // `write_all` call write again and again, each getting a fresh timeout. So write by hand and
+    // give every call only what is left of the overall deadline.
+    let mut written = 0usize;
+    let result = loop {
+        if written == payload.len() {
+            break SendResult::Delivered;
+        }
+        let remaining = TOTAL_DEADLINE.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break SendResult::DroppedWriteTimeout;
+        }
         let _ = stream.set_write_timeout(Some(remaining));
-        match stream.write_all(payload) {
-            Ok(()) => SendResult::Delivered,
+        match stream.write(&payload[written..]) {
+            Ok(0) => break SendResult::DroppedWriteError,
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e)
                 if matches!(
                     e.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                SendResult::DroppedWriteTimeout
+                break SendResult::DroppedWriteTimeout;
             }
-            Err(_) => SendResult::DroppedWriteError,
+            Err(_) => break SendResult::DroppedWriteError,
         }
     };
     SendOutcome {
@@ -319,7 +329,7 @@ mod tests {
             }
             let total: Duration = d.iter().sum();
             assert!(
-                total <= Duration::from_millis(160),
+                total <= RETRY_BUDGET, // 155 ms base + at most 25% jitter
                 "schedule total {total:?}"
             );
         }
@@ -424,7 +434,7 @@ mod tests {
         );
         assert_eq!(out.result, SendResult::DroppedWriteTimeout);
         assert!(
-            started.elapsed() < TOTAL_DEADLINE + Duration::from_millis(1500),
+            started.elapsed() < TOTAL_DEADLINE + Duration::from_millis(500),
             "{:?}",
             started.elapsed()
         );
