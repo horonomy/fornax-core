@@ -325,11 +325,25 @@ pub struct DropSummary {
 pub fn summarize_drops(home: &Path) -> Option<DropSummary> {
     use std::io::Read;
     let path = drop_file_path(home);
-    let len = std::fs::metadata(&path).ok()?.len();
+    // Same open flags as the writer: never follow a symlink planted at the trace path, and never
+    // block on a FIFO there (`fornax doctor` would otherwise hang); only a regular file counts.
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            )
+            .open(&path)
+            .ok()?
+    };
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
     let mut text = String::new();
-    std::fs::File::open(&path)
-        .ok()?
-        .take(DROP_FILE_CAP_BYTES + 4096)
+    file.take(DROP_FILE_CAP_BYTES + 4096)
         .read_to_string(&mut text)
         .ok()?;
     let mut count = 0usize;
@@ -461,6 +475,27 @@ mod tests {
         );
         assert_eq!((out.result, calls), (SendResult::NoDaemon, 1));
         assert!(out.result.drop_reason().is_none());
+    }
+
+    #[test]
+    fn a_symlink_or_fifo_at_the_trace_path_is_not_read() {
+        use std::os::unix::fs::symlink;
+        let home = temp_home("sumlink");
+        let real = home.join("real.jsonl");
+        std::fs::write(
+            &real,
+            "{\"ts\":\"2026-12-16T00:00:00Z\",\"reason\":\"refused_after_retry\"}\n",
+        )
+        .unwrap();
+        let trace = drop_file_path(&home);
+        symlink(&real, &trace).unwrap();
+        assert!(
+            summarize_drops(&home).is_none(),
+            "symlink must not be followed"
+        );
+        std::fs::remove_file(&trace).unwrap();
+        std::fs::copy(&real, &trace).unwrap();
+        assert_eq!(summarize_drops(&home).unwrap().count, 1);
     }
 
     #[test]
