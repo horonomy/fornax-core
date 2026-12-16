@@ -280,7 +280,7 @@ async fn submit_event(
                 send_with(
                     &home,
                     line.as_bytes(),
-                    |p| std::os::unix::net::UnixStream::connect(p),
+                    |p| fornax_types::ingest_client::connect_bounded(p, Duration::from_secs(2)),
                     &retry_delays(seed),
                 )
             })
