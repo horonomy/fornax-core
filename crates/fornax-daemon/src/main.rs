@@ -118,6 +118,60 @@ async fn shutdown_signal() {
     }
 }
 
+/// FORNX-509: ingest-health counters, one process lifetime (they reset on
+/// restart; `since` says when). They separate what the daemon admitted from
+/// the pressure signals that explain events a client never got to deliver.
+#[derive(Debug)]
+struct IngestCounters {
+    since: String,
+    connections_accepted: AtomicU64,
+    events_inserted: AtomicU64,
+    events_duplicate: AtomicU64,
+    /// Ingest lines the daemon admitted but could not store as an event (malformed or failed
+    /// processing); a quarantine write that itself fails is still counted. Counts every message
+    /// type, so submitted events <= inserted + duplicate + this + (lines lost on connections
+    /// counted in `connection_errors`); the bound is exact only once ingest is idle.
+    lines_quarantined: AtomicU64,
+    /// Connections that ended in an error (read failure, invalid UTF-8, reset): lines still
+    /// buffered on them were never parsed, so they are in no other counter.
+    connection_errors: AtomicU64,
+    accept_errors: AtomicU64,
+    max_consecutive_accept_errors: AtomicU64,
+    inflight_saturations: AtomicU64,
+}
+
+impl IngestCounters {
+    fn new() -> Self {
+        Self {
+            since: chrono::Utc::now().to_rfc3339(),
+            connections_accepted: AtomicU64::new(0),
+            events_inserted: AtomicU64::new(0),
+            events_duplicate: AtomicU64::new(0),
+            lines_quarantined: AtomicU64::new(0),
+            connection_errors: AtomicU64::new(0),
+            accept_errors: AtomicU64::new(0),
+            max_consecutive_accept_errors: AtomicU64::new(0),
+            inflight_saturations: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> serde_json::Value {
+        let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        serde_json::json!({
+            "since": self.since,
+            "connections_accepted": get(&self.connections_accepted),
+            "events_inserted": get(&self.events_inserted),
+            "events_duplicate": get(&self.events_duplicate),
+            "lines_quarantined": get(&self.lines_quarantined),
+            "connection_errors": get(&self.connection_errors),
+            "accept_errors": get(&self.accept_errors),
+            "max_consecutive_accept_errors": get(&self.max_consecutive_accept_errors),
+            "inflight_saturations": get(&self.inflight_saturations),
+            "inflight_cap": MAX_INFLIGHT_CONNECTIONS,
+        })
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     store: fornax_store::Store,
@@ -171,6 +225,8 @@ struct AppState {
     /// connections queue in the OS's own listen backlog rather than as
     /// open, unconsumed fds in this process.
     inflight: Arc<Semaphore>,
+    /// FORNX-509: ingest-health counters for this process lifetime.
+    ingest: Arc<IngestCounters>,
     /// HORO-1712 (post-review fix): session ids -- plus an `unknown` count
     /// for a handed-off connection whose session id isn't known yet --
     /// with an outstanding handed-off connection that has not yet made its
@@ -449,6 +505,7 @@ async fn main() -> anyhow::Result<()> {
         turn_advanced: Arc::new(Notify::new()),
         next_ticket: Arc::new(AtomicU64::new(0)),
         inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_CONNECTIONS)),
+        ingest: Arc::new(IngestCounters::new()),
         pending_handoff: Arc::new(std::sync::Mutex::new(PendingHandoff::default())),
         home_id: Arc::from(home_identity(&home).as_str()),
         trust: Arc::new(trusted),
@@ -657,11 +714,79 @@ enum Drain {
 async fn run_uds_server(sock_path: &PathBuf, state: AppState) -> anyhow::Result<()> {
     let listener = UnixListener::bind(sock_path)?;
     tracing::info!(path = %sock_path.display(), "UDS ingest listening");
+    let listener = &listener;
+    accept_loop(
+        move || async move { listener.accept().await.map(|(stream, _addr)| stream) },
+        state,
+        AcceptPolicy::DEFAULT,
+    )
+    .await
+}
+
+/// How the accept loop treats failed `accept()` calls (FORNX-509).
+#[derive(Clone, Copy)]
+struct AcceptPolicy {
+    /// Consecutive failures after which ingest is declared dead.
+    max_consecutive: u32,
+    backoff: Duration,
+    /// Descriptor exhaustion (`EMFILE`/`ENFILE`) is a resource condition that
+    /// clears when connections close, and a flood of local connections can
+    /// cause it: exiting on it would turn that flood into daemon restarts.
+    /// It backs off exponentially up to `exhaustion_backoff_cap` and only ends
+    /// ingest after this many consecutive failures.
+    max_consecutive_exhaustion: u32,
+    exhaustion_backoff_cap: Duration,
+}
+
+impl AcceptPolicy {
+    /// Other errors: 50 failures at 100 ms is about 5 s. Descriptor
+    /// exhaustion: 120 failures backing off to 5 s is about 10 minutes.
+    const DEFAULT: Self = Self {
+        max_consecutive: 50,
+        backoff: Duration::from_millis(100),
+        max_consecutive_exhaustion: 120,
+        exhaustion_backoff_cap: Duration::from_secs(5),
+    };
+}
+
+/// `EMFILE` (24), `ENFILE` (23) and `ENOMEM` (12) have the same numbers on Linux and macOS; `ENOBUFS` does not.
+fn is_fd_exhaustion(e: &std::io::Error) -> bool {
+    // 12 is ENOMEM (same on Linux and macOS): memory exhaustion clears like descriptor exhaustion.
+    // ENOBUFS (socket buffer exhaustion) has a different number per OS.
+    #[cfg(target_os = "macos")]
+    const ENOBUFS: i32 = 55;
+    #[cfg(not(target_os = "macos"))]
+    const ENOBUFS: i32 = 105;
+    matches!(e.raw_os_error(), Some(12) | Some(23) | Some(24)) || e.raw_os_error() == Some(ENOBUFS)
+}
+
+/// The accept loop, with `accept` injected so a test can fail it on demand.
+///
+/// A failed accept (fd exhaustion, an aborted connection) is retried after a
+/// back-off; a success resets the streak. A streak of
+/// `policy.max_consecutive` failures is not transient: the loop returns an
+/// error, `main` then stops the daemon non-zero and a supervisor restarts it,
+/// instead of leaving HTTP up with ingest dead.
+async fn accept_loop<F, Fut>(
+    mut accept: F,
+    state: AppState,
+    policy: AcceptPolicy,
+) -> anyhow::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<UnixStream>>,
+{
+    let mut consecutive: u32 = 0;
+    let mut streak_is_exhaustion = false;
     loop {
         let inflight = state.inflight.clone();
         let permit = match inflight.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
+                state
+                    .ingest
+                    .inflight_saturations
+                    .fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
                     cap = MAX_INFLIGHT_CONNECTIONS,
                     "UDS ingest at max inflight connections; accept is now blocked until one closes"
@@ -672,15 +797,52 @@ async fn run_uds_server(sock_path: &PathBuf, state: AppState) -> anyhow::Result<
                     .expect("AppState::inflight is never closed for the process lifetime")
             }
         };
-        let (stream, _addr) = match listener.accept().await {
-            Ok(accepted) => accepted,
+        let stream = match accept().await {
+            Ok(stream) => {
+                consecutive = 0;
+                state
+                    .ingest
+                    .connections_accepted
+                    .fetch_add(1, Ordering::Relaxed);
+                stream
+            }
             Err(e) => {
-                // A transient accept failure (fd exhaustion, an aborted
-                // connection) must not end ingest for the life of the
-                // process: log, release the permit, back off briefly, retry.
-                tracing::warn!(error = %e, "UDS accept failed; retrying");
+                // A streak is a run of the SAME kind of failure: 119 descriptor-exhaustion errors then
+                // one ordinary error starts a fresh ordinary streak instead of tripping its lower limit.
+                let exhausted_now = is_fd_exhaustion(&e);
+                if exhausted_now != streak_is_exhaustion {
+                    consecutive = 0;
+                    streak_is_exhaustion = exhausted_now;
+                }
+                consecutive += 1;
+                state.ingest.accept_errors.fetch_add(1, Ordering::Relaxed);
+                state
+                    .ingest
+                    .max_consecutive_accept_errors
+                    .fetch_max(u64::from(consecutive), Ordering::Relaxed);
                 drop(permit);
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                let exhausted = is_fd_exhaustion(&e);
+                let limit = if exhausted {
+                    policy.max_consecutive_exhaustion
+                } else {
+                    policy.max_consecutive
+                };
+                if consecutive >= limit {
+                    anyhow::bail!(
+                        "UDS accept failed {consecutive} consecutive times, last error: {e}"
+                    );
+                }
+                tracing::warn!(error = %e, consecutive, exhausted, "UDS accept failed; retrying");
+                let wait = if exhausted {
+                    let doublings = consecutive.saturating_sub(1).min(16);
+                    policy
+                        .backoff
+                        .saturating_mul(1u32 << doublings)
+                        .min(policy.exhaustion_backoff_cap)
+                } else {
+                    policy.backoff
+                };
+                tokio::time::sleep(wait).await;
                 continue;
             }
         };
@@ -698,7 +860,9 @@ async fn run_uds_server(sock_path: &PathBuf, state: AppState) -> anyhow::Result<
             // open connections, not just connections currently in the
             // accept loop.
             let _permit = permit;
+            let counters = state.ingest.clone();
             if let Err(e) = handle_connection_in_turn(stream, state, ticket).await {
+                counters.connection_errors.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(error = %e, "ingest connection ended with error");
             }
         });
@@ -1013,6 +1177,10 @@ async fn process_line(state: &AppState, line: &str, session_hint: &mut Option<St
         Ok(m) => m,
         Err(e) => {
             tracing::warn!(error = %e, "dropping malformed ingest line");
+            state
+                .ingest
+                .lines_quarantined
+                .fetch_add(1, Ordering::Relaxed);
             // FORNX-212: a malformed line is still possibly-real evidence
             // (e.g. a schema-mismatched adapter, not necessarily garbage) —
             // record it durably rather than letting the warn! be the only
@@ -1035,6 +1203,10 @@ async fn process_line(state: &AppState, line: &str, session_hint: &mut Option<St
     };
     if let Err(e) = handle_message(state, msg, session_hint).await {
         tracing::warn!(error = %e, "failed to process ingest message");
+        state
+            .ingest
+            .lines_quarantined
+            .fetch_add(1, Ordering::Relaxed);
         // HORO-1712 (security-review follow-up on the id-collision fix):
         // `IdCollision` is the one `handle_message` error that can fire on
         // a *complete, well-formed* Event/Evidence message whose own
@@ -1164,8 +1336,14 @@ async fn handle_message(
             // collision; it propagates via `?` into `process_line`'s
             // existing `HandleError` quarantine path unchanged.
             match state.store.insert_event(&ev).await? {
-                fornax_store::InsertOutcome::Inserted => {}
+                fornax_store::InsertOutcome::Inserted => {
+                    state.ingest.events_inserted.fetch_add(1, Ordering::Relaxed);
+                }
                 fornax_store::InsertOutcome::Duplicate => {
+                    state
+                        .ingest
+                        .events_duplicate
+                        .fetch_add(1, Ordering::Relaxed);
                     tracing::debug!(event_id = %ev.id, session_id = %ev.session_id, "duplicate event id -- idempotent replay, not re-inserted");
                 }
             }
@@ -1557,6 +1735,15 @@ async fn api_status(
     State(state): State<AppState>,
     Query(q): Query<StatusQuery>,
 ) -> Json<serde_json::Value> {
+    let Json(mut body) = api_status_inner(&state, q).await;
+    // FORNX-509: every answer carries the ingest-health block, additively.
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("ingest".to_string(), state.ingest.snapshot());
+    }
+    Json(body)
+}
+
+async fn api_status_inner(state: &AppState, q: StatusQuery) -> Json<serde_json::Value> {
     match q.session.filter(|s| !s.trim().is_empty()) {
         // A legacy placeholder ("unknown", a rollout path) is not a session
         // identity: never answer it as a session reading (FORNX-465).
@@ -3572,6 +3759,7 @@ mod tests {
             turn_advanced: Arc::new(Notify::new()),
             next_ticket: Arc::new(AtomicU64::new(0)),
             inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_CONNECTIONS)),
+            ingest: Arc::new(IngestCounters::new()),
             pending_handoff: Arc::new(std::sync::Mutex::new(PendingHandoff::default())),
             home_id: Arc::from(format!("test-home-{}", Uuid::new_v4()).as_str()),
             trust: Arc::new(None),
@@ -4387,6 +4575,266 @@ mod tests {
                 resp.0.get("unattributed_session").is_none(),
                 "session={blank:?} is absent, not a legacy placeholder"
             );
+        }
+    }
+
+    // ---- FORNX-509: accept escalation and ingest-health counters ----------
+
+    fn fast_policy(max_consecutive: u32) -> AcceptPolicy {
+        AcceptPolicy {
+            max_consecutive,
+            backoff: Duration::from_millis(1),
+            max_consecutive_exhaustion: max_consecutive * 4,
+            exhaustion_backoff_cap: Duration::from_millis(4),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streak_of_accept_failures_ends_the_loop_with_an_error() {
+        let state = test_state().await;
+        let result = accept_loop(
+            || async { Err(std::io::Error::other("injected accept failure")) },
+            state.clone(),
+            fast_policy(3),
+        )
+        .await;
+        let err = result.expect_err("persistent accept failures must end ingest");
+        assert!(err.to_string().contains("3 consecutive"), "{err}");
+        let counters = state.ingest.snapshot();
+        assert_eq!(counters["accept_errors"], 3);
+        assert_eq!(counters["max_consecutive_accept_errors"], 3);
+        assert_eq!(counters["connections_accepted"], 0);
+    }
+
+    #[tokio::test]
+    async fn descriptor_exhaustion_is_retried_longer_than_other_accept_errors() {
+        let state = test_state().await;
+        // EMFILE (24): fatal only after 4x the ordinary streak (12 here), not 3.
+        let result = accept_loop(
+            || async { Err(std::io::Error::from_raw_os_error(24)) },
+            state.clone(),
+            fast_policy(3),
+        )
+        .await;
+        let err = result.expect_err("exhaustion that never clears must still end ingest");
+        assert!(err.to_string().contains("12 consecutive"), "{err}");
+        assert_eq!(state.ingest.snapshot()["accept_errors"], 12);
+    }
+
+    #[test]
+    fn exhaustion_classification_matches_emfile_and_enfile_only() {
+        assert!(is_fd_exhaustion(&std::io::Error::from_raw_os_error(24)));
+        assert!(is_fd_exhaustion(&std::io::Error::from_raw_os_error(23)));
+        assert!(is_fd_exhaustion(&std::io::Error::from_raw_os_error(12))); // ENOMEM
+        assert!(!is_fd_exhaustion(&std::io::Error::from_raw_os_error(9))); // EBADF
+        #[cfg(target_os = "macos")]
+        assert!(is_fd_exhaustion(&std::io::Error::from_raw_os_error(55))); // ENOBUFS
+        #[cfg(not(target_os = "macos"))]
+        assert!(is_fd_exhaustion(&std::io::Error::from_raw_os_error(105))); // ENOBUFS
+        assert!(!is_fd_exhaustion(&std::io::Error::other("x")));
+    }
+
+    #[tokio::test]
+    async fn a_change_of_failure_kind_starts_a_fresh_streak() {
+        use std::sync::atomic::AtomicUsize;
+        let state = test_state().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        // 4 descriptor-exhaustion failures (limit 12 here), then ordinary ones (limit 3): the
+        // ordinary streak must start at 1, so the loop ends after 4 + 3 = 7 failures, not at 5.
+        let result = accept_loop(
+            move || {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < 4 {
+                        Err(std::io::Error::from_raw_os_error(24))
+                    } else {
+                        Err(std::io::Error::other("ordinary"))
+                    }
+                }
+            },
+            state.clone(),
+            fast_policy(3),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
+        assert_eq!(state.ingest.snapshot()["accept_errors"], 7);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_dies_on_invalid_utf8_is_counted() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt;
+        let state = test_state().await;
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let mut ours = Some(ours);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        // First accept hands the loop one connection; every later accept waits forever.
+        let handle = tokio::spawn(accept_loop(
+            move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let next = ours.take();
+                async move {
+                    match next {
+                        Some(stream) => Ok(stream),
+                        None => std::future::pending().await,
+                    }
+                }
+            },
+            state.clone(),
+            fast_policy(3),
+        ));
+        theirs.write_all(&[0xff, 0xfe, b'\n']).await.unwrap();
+        theirs.shutdown().await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state.ingest.snapshot()["connection_errors"] == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the failed connection was never counted"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        handle.abort();
+        let counters = state.ingest.snapshot();
+        assert_eq!(counters["connection_errors"], 1);
+        assert_eq!(counters["connections_accepted"], 1);
+        assert_eq!(counters["events_inserted"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_success_resets_the_accept_failure_streak() {
+        use std::sync::atomic::AtomicUsize;
+        let state = test_state().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        // fail, fail, succeed, then fail until the loop gives up: without the
+        // reset it would have ended on the third call with 3 errors.
+        let result = accept_loop(
+            move || {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 2 {
+                        let (ours, _theirs) = UnixStream::pair()?;
+                        Ok(ours)
+                    } else {
+                        Err(std::io::Error::other("injected accept failure"))
+                    }
+                }
+            },
+            state.clone(),
+            fast_policy(3),
+        )
+        .await;
+        assert!(result.is_err());
+        let counters = state.ingest.snapshot();
+        assert_eq!(counters["connections_accepted"], 1);
+        assert_eq!(
+            counters["accept_errors"], 5,
+            "2 before the success, 3 after"
+        );
+        assert_eq!(counters["max_consecutive_accept_errors"], 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn inflight_saturation_is_counted() {
+        let mut state = test_state().await;
+        state.inflight = Arc::new(Semaphore::new(0));
+        let observed = state.clone();
+        let handle = tokio::spawn(accept_loop(
+            || async { Err(std::io::Error::other("never reached")) },
+            state,
+            fast_policy(3),
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while observed.ingest.snapshot()["inflight_saturations"] == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "saturation never counted"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        handle.abort();
+        assert_eq!(observed.ingest.snapshot()["accept_errors"], 0);
+    }
+
+    #[tokio::test]
+    async fn inserted_and_duplicate_events_are_counted_apart() {
+        let state = test_state().await;
+        let mut hint = None;
+        let event = AgentEvent {
+            id: Uuid::new_v4(),
+            session_id: "fornx-509-counters".to_string(),
+            provider: Provider::ClaudeCode,
+            kind: EventKind::PreToolUse,
+            observed_at: "2026-12-14T00:00:00Z".to_string(),
+            tool_name: Some("Bash".to_string()),
+            tool_input: Some(serde_json::json!({"command": "true"})),
+            tool_response: None,
+            raw: serde_json::json!({}),
+        };
+        for _ in 0..2 {
+            handle_message(&state, IngestMessage::Event(event.clone()), &mut hint)
+                .await
+                .expect("handle event");
+        }
+        let counters = state.ingest.snapshot();
+        assert_eq!(counters["events_inserted"], 1);
+        assert_eq!(counters["events_duplicate"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_line_that_cannot_be_stored_is_counted_as_quarantined() {
+        let state = test_state().await;
+        let mut hint = None;
+        process_line(&state, "this is not json", &mut hint).await;
+        assert_eq!(state.ingest.snapshot()["lines_quarantined"], 1);
+        // a well-formed event is not
+        let event = AgentEvent {
+            id: Uuid::new_v4(),
+            session_id: "fornx-509-quarantine".to_string(),
+            provider: Provider::ClaudeCode,
+            kind: EventKind::PreToolUse,
+            observed_at: "2026-12-14T00:00:00Z".to_string(),
+            tool_name: Some("Bash".to_string()),
+            tool_input: Some(serde_json::json!({"command": "true"})),
+            tool_response: None,
+            raw: serde_json::json!({}),
+        };
+        let line = serde_json::to_string(&IngestMessage::Event(event)).unwrap();
+        process_line(&state, &line, &mut hint).await;
+        let counters = state.ingest.snapshot();
+        assert_eq!(counters["lines_quarantined"], 1);
+        assert_eq!(counters["events_inserted"], 1);
+    }
+
+    #[tokio::test]
+    async fn api_status_carries_the_ingest_block_in_every_branch() {
+        let state = test_state().await;
+        for session in [
+            None,
+            Some("fornx-509-no-such-session".to_string()),
+            Some(" ".to_string()),
+        ] {
+            let resp = api_status(State(state.clone()), Query(StatusQuery { session })).await;
+            let ingest = &resp.0["ingest"];
+            assert!(ingest.is_object(), "missing ingest block: {}", resp.0);
+            for key in [
+                "since",
+                "connections_accepted",
+                "events_inserted",
+                "events_duplicate",
+                "lines_quarantined",
+                "connection_errors",
+                "accept_errors",
+                "max_consecutive_accept_errors",
+                "inflight_saturations",
+                "inflight_cap",
+            ] {
+                assert!(ingest.get(key).is_some(), "ingest.{key} missing");
+            }
         }
     }
 
@@ -5942,6 +6390,7 @@ mod tests {
             turn_advanced: Arc::new(Notify::new()),
             next_ticket: Arc::new(AtomicU64::new(0)),
             inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_CONNECTIONS)),
+            ingest: Arc::new(IngestCounters::new()),
             pending_handoff: Arc::new(std::sync::Mutex::new(PendingHandoff::default())),
             home_id: Arc::from(format!("test-home-{}", Uuid::new_v4()).as_str()),
             trust: Arc::new(None),
@@ -6175,6 +6624,7 @@ mod tests {
             turn_advanced: Arc::new(Notify::new()),
             next_ticket: Arc::new(AtomicU64::new(0)),
             inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_CONNECTIONS)),
+            ingest: Arc::new(IngestCounters::new()),
             pending_handoff: Arc::new(std::sync::Mutex::new(PendingHandoff::default())),
             home_id: Arc::from(format!("test-home-{}", Uuid::new_v4()).as_str()),
             trust: Arc::new(None),
