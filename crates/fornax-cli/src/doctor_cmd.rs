@@ -108,7 +108,7 @@ pub fn checks(i: &Inputs) -> Vec<Check> {
         // A full trace file records nothing further, so an old last entry proves nothing about now.
         let gap = recent || d.capped;
         let cap = if d.capped {
-            " (the trace file is full: later drops are not recorded)"
+            " (the trace file is full: later drops are not recorded; delete it after reading to start a fresh trace)"
         } else {
             ""
         };
