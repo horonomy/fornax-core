@@ -105,19 +105,25 @@ pub fn checks(i: &Inputs) -> Vec<Check> {
         let recent = chrono::DateTime::parse_from_rfc3339(&d.last_ts)
             .map(|t| chrono::Utc::now().signed_duration_since(t) < chrono::Duration::hours(24))
             .unwrap_or(true);
+        // A full trace file records nothing further, so an old last entry proves nothing about now.
+        let gap = recent || d.capped;
         let cap = if d.capped {
             " (the trace file is full: later drops are not recorded)"
         } else {
             ""
         };
+        let why = if d.last_reason == "refused_after_retry" {
+            "more hook processes connected at once than the daemon's socket backlog holds"
+        } else {
+            "a hook could not finish writing to the daemon before its deadline or failed mid-write"
+        };
         out.push(Check::new(
-            !recent,
+            !gap,
             "ingest drops",
-            if recent {
+            if gap {
                 format!(
                     "{} event batch(es) were dropped by a hook while the daemon was running; \
-                     last {} ({}){cap} -- more hook processes connected at once than the \
-                     daemon's socket backlog holds; see {}",
+                     last {} ({}){cap} -- {why}; see {}",
                     d.count,
                     d.last_ts,
                     d.last_reason,
@@ -125,7 +131,7 @@ pub fn checks(i: &Inputs) -> Vec<Check> {
                 )
             } else {
                 format!(
-                    "{} historical drop(s), none in the last 24 h (last {} {}){cap}",
+                    "{} historical drop(s), none in the last 24 h (last {} {})",
                     d.count, d.last_ts, d.last_reason
                 )
             },
@@ -986,5 +992,10 @@ mod tests {
         std::fs::write(&path, body).unwrap();
         let c = drops_check(&w).expect("row");
         assert!(c.detail.contains("trace file is full"), "{}", c.detail);
+        assert_eq!(
+            c.status,
+            Status::Gap,
+            "a full trace file cannot show the drops are over"
+        );
     }
 }

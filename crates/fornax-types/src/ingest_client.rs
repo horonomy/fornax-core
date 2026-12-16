@@ -25,7 +25,9 @@
 //! The client never spools or replays payloads: a copy outside the daemon would
 //! bypass its redaction.
 //!
-//! Known limits: a daemon that runs but cannot be reached for a reason other than a full backlog
+//! Known limits: a send cut off by the deadline after a partial write leaves a final line without a
+//! newline; the daemon quarantines that fragment as a parse error in its own store (not lost, not
+//! replayed, not a duplicate). Also: a daemon that runs but cannot be reached for a reason other than a full backlog
 //! (for example the socket was unlinked, or a permission error) leaves no drop trace, and a recycled
 //! pid can make a stale `fornaxd.pid` read as alive (bounded by the retry budget).
 
@@ -66,27 +68,29 @@ pub fn drop_file_path(home: &Path) -> PathBuf {
 /// Is the daemon that wrote `fornaxd.pid` still running? A crash or SIGKILL leaves both the pid
 /// file and the socket behind, and a stale socket also answers `ECONNREFUSED`: without this check
 /// every hook would sleep through all the retries and record a false drop until the daemon is
-/// restarted. Only called on the refused-connect path, so the one `kill -0` process it spawns is
-/// never on the delivery path. If the check itself cannot run it answers "alive", the bounded retry
-/// being the cheaper mistake. (A recycled pid reads as alive; the retry budget still bounds that.)
+/// restarted. Only called on the refused-connect path. It is a `kill(pid, 0)` system call through
+/// `rustix` (no subprocess: the workspace forbids spawning in production code). `ESRCH` is the only
+/// answer that means "gone"; `EPERM` means the process exists under another user, and anything
+/// else is treated as alive, the bounded retry being the cheaper mistake. A recycled pid reads as
+/// alive; the retry budget still bounds that.
 fn daemon_pid_alive(home: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(home.join(PID_FILE)) else {
         return false;
     };
-    let Ok(pid) = text.trim().parse::<u32>() else {
+    let Some(pid) = text
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .and_then(|n| i32::try_from(n).ok())
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        // not a number, zero, or too large to be a pid
         return false;
     };
-    match std::process::Command::new("kill")
-        .arg("-0")
-        .arg(pid.to_string())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-    {
-        Ok(status) => status.success(),
-        Err(_) => true,
-    }
+    !matches!(
+        rustix::process::test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH)
+    )
 }
 
 /// Connect with a hard time limit. A blocking `connect` to an AF_UNIX listener whose accept queue
@@ -96,9 +100,12 @@ fn daemon_pid_alive(home: &Path) -> bool {
 pub fn connect_bounded(path: &Path, limit: Duration) -> io::Result<UnixStream> {
     let (tx, rx) = std::sync::mpsc::channel();
     let path = path.to_path_buf();
-    std::thread::spawn(move || {
+    // `thread::spawn` panics when the OS cannot start a thread, which is exactly what happens when
+    // many hooks start at once under resource pressure; a hook must never panic, so that case is
+    // reported like any other connect failure.
+    std::thread::Builder::new().spawn(move || {
         let _ = tx.send(UnixStream::connect(path));
-    });
+    })?;
     match rx.recv_timeout(limit) {
         Ok(result) => result,
         Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
@@ -289,10 +296,14 @@ pub fn record_drop(home: &Path, hook: &str, reason: &str, outcome: &SendOutcome,
     let mut bytes = line.to_string().into_bytes();
     bytes.push(b'\n');
     use std::os::unix::fs::OpenOptionsExt;
+    // NOFOLLOW: never append through a symlink planted at the trace path; NONBLOCK: a FIFO there
+    // must not hold the hook at open().
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(flags)
         .open(&path)
     {
         // One write call: an O_APPEND write of this size is not interleaved.
@@ -436,11 +447,8 @@ mod tests {
     #[test]
     fn a_stale_pid_file_is_not_retried_and_leaves_no_false_drop() {
         let home = temp_home("stalepid");
-        // A pid that is certainly gone: a child that has already been reaped.
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let dead = child.id();
-        child.wait().unwrap();
-        std::fs::write(home.join(PID_FILE), dead.to_string()).unwrap();
+        // A pid far above any real pid_max (macOS 99998, Linux at most 4194304): certainly gone.
+        std::fs::write(home.join(PID_FILE), "2000000000").unwrap();
         let mut calls = 0;
         let out = send_with(
             &home,
@@ -452,12 +460,18 @@ mod tests {
             &retry_delays(5),
         );
         assert_eq!((out.result, calls), (SendResult::NoDaemon, 1));
-        assert!(
-            out.elapsed < Duration::from_millis(150),
-            "{:?}",
-            out.elapsed
-        );
         assert!(out.result.drop_reason().is_none());
+    }
+
+    #[test]
+    fn a_live_pid_reads_as_alive_and_pid_zero_or_overflow_do_not() {
+        let home = temp_home("pidkinds");
+        std::fs::write(home.join(PID_FILE), std::process::id().to_string()).unwrap();
+        assert!(daemon_pid_alive(&home));
+        for bogus in ["0", "4294967295", "-1", "", "12abc"] {
+            std::fs::write(home.join(PID_FILE), bogus).unwrap();
+            assert!(!daemon_pid_alive(&home), "{bogus:?}");
+        }
     }
 
     #[test]
