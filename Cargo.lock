@@ -1228,6 +1228,7 @@ dependencies = [
  "hex",
  "num-bigint",
  "num-traits",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
