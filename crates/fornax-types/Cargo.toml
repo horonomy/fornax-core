@@ -22,3 +22,6 @@ sha2.workspace = true
 hex.workspace = true
 ed25519-dalek.workspace = true
 base64.workspace = true
+# FORNX-509: kill(pid, 0) and O_NOFOLLOW for the hook ingest client. Same exact pin and a subset of the features
+# fornax-cli and fornax-store already use, so no new package enters the lockfile.
+rustix = { version = "=1.1.5", features = ["fs", "process"] }
