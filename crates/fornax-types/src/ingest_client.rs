@@ -24,6 +24,10 @@
 //!
 //! The client never spools or replays payloads: a copy outside the daemon would
 //! bypass its redaction.
+//!
+//! Known limits: a daemon that runs but cannot be reached for a reason other than a full backlog
+//! (for example the socket was unlinked, or a permission error) leaves no drop trace, and a recycled
+//! pid can make a stale `fornaxd.pid` read as alive (bounded by the retry budget).
 
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
@@ -59,8 +63,46 @@ pub fn drop_file_path(home: &Path) -> PathBuf {
     home.join(DROP_FILE)
 }
 
-fn pid_present(home: &Path) -> bool {
-    home.join(PID_FILE).exists()
+/// Is the daemon that wrote `fornaxd.pid` still running? A crash or SIGKILL leaves both the pid
+/// file and the socket behind, and a stale socket also answers `ECONNREFUSED`: without this check
+/// every hook would sleep through all the retries and record a false drop until the daemon is
+/// restarted. Only called on the refused-connect path, so the one `kill -0` process it spawns is
+/// never on the delivery path. If the check itself cannot run it answers "alive", the bounded retry
+/// being the cheaper mistake. (A recycled pid reads as alive; the retry budget still bounds that.)
+fn daemon_pid_alive(home: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(home.join(PID_FILE)) else {
+        return false;
+    };
+    let Ok(pid) = text.trim().parse::<u32>() else {
+        return false;
+    };
+    match std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) => status.success(),
+        Err(_) => true,
+    }
+}
+
+/// Connect with a hard time limit. A blocking `connect` to an AF_UNIX listener whose accept queue
+/// is full sleeps in the kernel until the peer accepts (Linux), so the deadline must not depend
+/// on it returning: the connect runs on a helper thread and is abandoned when time runs out (the
+/// hook process exits right after, which ends the thread).
+pub fn connect_bounded(path: &Path, limit: Duration) -> io::Result<UnixStream> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(UnixStream::connect(path));
+    });
+    match rx.recv_timeout(limit) {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+    }
 }
 
 /// Backoff before each retry: the base delays with +/-25% jitter from `seed`.
@@ -92,7 +134,7 @@ fn jitter_seed() -> u64 {
 fn is_backlog_refusal(e: &io::Error) -> bool {
     matches!(
         e.kind(),
-        io::ErrorKind::ConnectionRefused | io::ErrorKind::WouldBlock
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
     )
 }
 
@@ -146,7 +188,7 @@ where
         match connect(&sock) {
             Ok(s) => break s,
             Err(e) => {
-                let retryable = is_backlog_refusal(&e) && pid_present(home);
+                let retryable = is_backlog_refusal(&e) && daemon_pid_alive(home);
                 let next = delays.get(attempts as usize - 1).copied();
                 match next {
                     Some(delay) if retryable && start.elapsed() + delay <= RETRY_BUDGET => {
@@ -215,10 +257,11 @@ pub fn send_lines(hook: &str, lines: &[String]) -> SendOutcome {
             payload.push(b'\n');
         }
     }
+    let started = Instant::now();
     let outcome = send_with(
         &home,
         &payload,
-        |p| UnixStream::connect(p),
+        |p| connect_bounded(p, TOTAL_DEADLINE.saturating_sub(started.elapsed())),
         &retry_delays(jitter_seed()),
     );
     if let Some(reason) = outcome.result.drop_reason() {
@@ -245,9 +288,11 @@ pub fn record_drop(home: &Path, hook: &str, reason: &str, outcome: &SendOutcome,
     });
     let mut bytes = line.to_string().into_bytes();
     bytes.push(b'\n');
+    use std::os::unix::fs::OpenOptionsExt;
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(&path)
     {
         // One write call: an O_APPEND write of this size is not interleaved.
@@ -338,7 +383,7 @@ mod tests {
     #[test]
     fn no_socket_file_means_one_attempt_and_no_trace() {
         let home = temp_home("enoent");
-        std::fs::write(home.join(PID_FILE), "1").unwrap();
+        std::fs::write(home.join(PID_FILE), std::process::id().to_string()).unwrap();
         let mut calls = 0;
         let out = send_with(
             &home,
@@ -371,9 +416,9 @@ mod tests {
     #[test]
     fn refused_with_a_pid_file_is_retried_then_dropped_within_budget() {
         let home = temp_home("retry");
-        std::fs::write(home.join(PID_FILE), "1").unwrap();
+        std::fs::write(home.join(PID_FILE), std::process::id().to_string()).unwrap();
         let mut calls = 0;
-        let delays = retry_delays(99);
+        // Fixed 1 ms delays: the call count must not depend on how long a loaded machine oversleeps.
         let out = send_with(
             &home,
             b"x\n",
@@ -381,21 +426,62 @@ mod tests {
                 calls += 1;
                 refused()
             },
-            &delays,
+            &fast_delays(),
         );
         assert_eq!(out.result, SendResult::DroppedRefused);
         assert_eq!(calls, 6, "one attempt plus five retries");
+        assert!(out.elapsed <= RETRY_BUDGET, "{:?}", out.elapsed);
+    }
+
+    #[test]
+    fn a_stale_pid_file_is_not_retried_and_leaves_no_false_drop() {
+        let home = temp_home("stalepid");
+        // A pid that is certainly gone: a child that has already been reaped.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        std::fs::write(home.join(PID_FILE), dead.to_string()).unwrap();
+        let mut calls = 0;
+        let out = send_with(
+            &home,
+            b"x\n",
+            |_| {
+                calls += 1;
+                refused()
+            },
+            &retry_delays(5),
+        );
+        assert_eq!((out.result, calls), (SendResult::NoDaemon, 1));
         assert!(
-            out.elapsed <= RETRY_BUDGET + Duration::from_millis(50),
+            out.elapsed < Duration::from_millis(150),
             "{:?}",
             out.elapsed
         );
+        assert!(out.result.drop_reason().is_none());
+    }
+
+    #[test]
+    fn a_pid_file_that_is_not_a_number_is_not_a_running_daemon() {
+        let home = temp_home("badpid");
+        std::fs::write(home.join(PID_FILE), "not-a-pid").unwrap();
+        let out = send_with(&home, b"x\n", |_| refused(), &fast_delays());
+        assert_eq!(out.result, SendResult::NoDaemon);
+    }
+
+    #[test]
+    fn a_bounded_connect_reaches_a_listener_and_reports_a_missing_socket() {
+        let home = temp_home("bounded");
+        let sock = sock_path(&home);
+        let err = connect_bounded(&sock, Duration::from_secs(2)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let _listener = UnixListener::bind(&sock).unwrap();
+        assert!(connect_bounded(&sock, Duration::from_secs(2)).is_ok());
     }
 
     #[test]
     fn success_on_a_later_attempt_stops_retrying_and_delivers() {
         let home = temp_home("later");
-        std::fs::write(home.join(PID_FILE), "1").unwrap();
+        std::fs::write(home.join(PID_FILE), std::process::id().to_string()).unwrap();
         let listener = UnixListener::bind(sock_path(&home)).unwrap();
         let mut calls = 0;
         let sock = sock_path(&home);
