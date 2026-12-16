@@ -25,6 +25,10 @@ jobs:
   # change must validate itself), and the contract/schema surfaces
   # (`crates/fornax-types/**`, `crates/fornax-adapter-conformance/**`,
   # FORNX-14/230/231) that cross-repo consumers depend on.
+  # The release candidate manifest (`release/**`) pins the exact commits that
+  # release gates run against, so a change to it also runs the full suite: a
+  # re-pin PR must show the required `rust` check passing on its own head, not
+  # a skipped one (the owner-merge runner refuses a skipped required check).
   #
   # `push` (the release/main lane) and manual `workflow_dispatch` always
   # resolve to `code=true` here — path filtering only ever narrows the PR
@@ -64,7 +68,7 @@ jobs:
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if echo "$changed" | grep -Eq '\.rs$|(^|/)Cargo\.(toml|lock)$|^\.github/|^crates/fornax-types/|^crates/fornax-adapter-conformance/'; then
+          if echo "$changed" | grep -Eq '\.rs$|(^|/)Cargo\.(toml|lock)$|^\.github/|^release/|^crates/fornax-types/|^crates/fornax-adapter-conformance/'; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
