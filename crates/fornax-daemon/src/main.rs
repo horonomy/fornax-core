@@ -128,9 +128,13 @@ struct IngestCounters {
     events_inserted: AtomicU64,
     events_duplicate: AtomicU64,
     /// Ingest lines the daemon admitted but could not store as an event (malformed or failed
-    /// processing); each is kept in `ingest_quarantine`. Counts every message type, so submitted
-    /// events <= inserted + duplicate + this.
+    /// processing); a quarantine write that itself fails is still counted. Counts every message
+    /// type, so submitted events <= inserted + duplicate + this + (lines lost on connections
+    /// counted in `connection_errors`); the bound is exact only once ingest is idle.
     lines_quarantined: AtomicU64,
+    /// Connections that ended in an error (read failure, invalid UTF-8, reset): lines still
+    /// buffered on them were never parsed, so they are in no other counter.
+    connection_errors: AtomicU64,
     accept_errors: AtomicU64,
     max_consecutive_accept_errors: AtomicU64,
     inflight_saturations: AtomicU64,
@@ -144,6 +148,7 @@ impl IngestCounters {
             events_inserted: AtomicU64::new(0),
             events_duplicate: AtomicU64::new(0),
             lines_quarantined: AtomicU64::new(0),
+            connection_errors: AtomicU64::new(0),
             accept_errors: AtomicU64::new(0),
             max_consecutive_accept_errors: AtomicU64::new(0),
             inflight_saturations: AtomicU64::new(0),
@@ -158,6 +163,7 @@ impl IngestCounters {
             "events_inserted": get(&self.events_inserted),
             "events_duplicate": get(&self.events_duplicate),
             "lines_quarantined": get(&self.lines_quarantined),
+            "connection_errors": get(&self.connection_errors),
             "accept_errors": get(&self.accept_errors),
             "max_consecutive_accept_errors": get(&self.max_consecutive_accept_errors),
             "inflight_saturations": get(&self.inflight_saturations),
@@ -743,10 +749,15 @@ impl AcceptPolicy {
     };
 }
 
-/// `EMFILE` (24), `ENFILE` (23) and `ENOMEM` (12) have the same numbers on Linux and macOS.
+/// `EMFILE` (24), `ENFILE` (23) and `ENOMEM` (12) have the same numbers on Linux and macOS; `ENOBUFS` does not.
 fn is_fd_exhaustion(e: &std::io::Error) -> bool {
     // 12 is ENOMEM (same on Linux and macOS): memory exhaustion clears like descriptor exhaustion.
-    matches!(e.raw_os_error(), Some(12) | Some(23) | Some(24))
+    // ENOBUFS (socket buffer exhaustion) has a different number per OS.
+    #[cfg(target_os = "macos")]
+    const ENOBUFS: i32 = 55;
+    #[cfg(not(target_os = "macos"))]
+    const ENOBUFS: i32 = 105;
+    matches!(e.raw_os_error(), Some(12) | Some(23) | Some(24)) || e.raw_os_error() == Some(ENOBUFS)
 }
 
 /// The accept loop, with `accept` injected so a test can fail it on demand.
@@ -766,6 +777,7 @@ where
     Fut: std::future::Future<Output = std::io::Result<UnixStream>>,
 {
     let mut consecutive: u32 = 0;
+    let mut streak_is_exhaustion = false;
     loop {
         let inflight = state.inflight.clone();
         let permit = match inflight.clone().try_acquire_owned() {
@@ -795,6 +807,13 @@ where
                 stream
             }
             Err(e) => {
+                // A streak is a run of the SAME kind of failure: 119 descriptor-exhaustion errors then
+                // one ordinary error starts a fresh ordinary streak instead of tripping its lower limit.
+                let exhausted_now = is_fd_exhaustion(&e);
+                if exhausted_now != streak_is_exhaustion {
+                    consecutive = 0;
+                    streak_is_exhaustion = exhausted_now;
+                }
                 consecutive += 1;
                 state.ingest.accept_errors.fetch_add(1, Ordering::Relaxed);
                 state
@@ -841,7 +860,9 @@ where
             // open connections, not just connections currently in the
             // accept loop.
             let _permit = permit;
+            let counters = state.ingest.clone();
             if let Err(e) = handle_connection_in_turn(stream, state, ticket).await {
+                counters.connection_errors.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(error = %e, "ingest connection ended with error");
             }
         });
@@ -4606,7 +4627,80 @@ mod tests {
         assert!(is_fd_exhaustion(&std::io::Error::from_raw_os_error(23)));
         assert!(is_fd_exhaustion(&std::io::Error::from_raw_os_error(12))); // ENOMEM
         assert!(!is_fd_exhaustion(&std::io::Error::from_raw_os_error(9))); // EBADF
+        #[cfg(target_os = "macos")]
+        assert!(is_fd_exhaustion(&std::io::Error::from_raw_os_error(55))); // ENOBUFS
+        #[cfg(not(target_os = "macos"))]
+        assert!(is_fd_exhaustion(&std::io::Error::from_raw_os_error(105))); // ENOBUFS
         assert!(!is_fd_exhaustion(&std::io::Error::other("x")));
+    }
+
+    #[tokio::test]
+    async fn a_change_of_failure_kind_starts_a_fresh_streak() {
+        use std::sync::atomic::AtomicUsize;
+        let state = test_state().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        // 4 descriptor-exhaustion failures (limit 12 here), then ordinary ones (limit 3): the
+        // ordinary streak must start at 1, so the loop ends after 4 + 3 = 7 failures, not at 5.
+        let result = accept_loop(
+            move || {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < 4 {
+                        Err(std::io::Error::from_raw_os_error(24))
+                    } else {
+                        Err(std::io::Error::other("ordinary"))
+                    }
+                }
+            },
+            state.clone(),
+            fast_policy(3),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
+        assert_eq!(state.ingest.snapshot()["accept_errors"], 7);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_dies_on_invalid_utf8_is_counted() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt;
+        let state = test_state().await;
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let mut ours = Some(ours);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        // First accept hands the loop one connection; every later accept waits forever.
+        let handle = tokio::spawn(accept_loop(
+            move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let next = ours.take();
+                async move {
+                    match next {
+                        Some(stream) => Ok(stream),
+                        None => std::future::pending().await,
+                    }
+                }
+            },
+            state.clone(),
+            fast_policy(3),
+        ));
+        theirs.write_all(&[0xff, 0xfe, b'\n']).await.unwrap();
+        theirs.shutdown().await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state.ingest.snapshot()["connection_errors"] == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the failed connection was never counted"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        handle.abort();
+        let counters = state.ingest.snapshot();
+        assert_eq!(counters["connection_errors"], 1);
+        assert_eq!(counters["connections_accepted"], 1);
+        assert_eq!(counters["events_inserted"], 0);
     }
 
     #[tokio::test]
@@ -4733,6 +4827,7 @@ mod tests {
                 "events_inserted",
                 "events_duplicate",
                 "lines_quarantined",
+                "connection_errors",
                 "accept_errors",
                 "max_consecutive_accept_errors",
                 "inflight_saturations",
