@@ -70,9 +70,9 @@ claims more than the recorded evidence supports.
   codex` turns capture off (it is left on, with a message, if it watches a
   different Codex home). **Privacy:** captured data is stored locally and
   passes secret-pattern redaction only; there is no PII redaction (cloud upload
-  is a separate opt-in and is off by default). A Codex claim can be `Verified`
-  only when Codex reports a literal exit code of 0; heuristic-only evidence
-  stays `Review` (ADR-0025). Install, uninstall and plan print one outcome per
+  is a separate opt-in and is off by default). A Codex `test_result` claim is at
+  most `Review` (no shipped attestor, ADR-0025; a literal non-zero exit is
+  still `Contradicted`). Install, uninstall and plan print one outcome per
   line. Known limit: `install` still writes the capture marker when the
   `notify` edit is refused, because capture is a separate opt-in.
 
