@@ -478,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn a_symlink_or_fifo_at_the_trace_path_is_not_read() {
+    fn a_symlink_at_the_trace_path_is_not_read() {
         use std::os::unix::fs::symlink;
         let home = temp_home("sumlink");
         let real = home.join("real.jsonl");
