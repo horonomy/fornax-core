@@ -265,11 +265,10 @@ async fn submit_event(
                 Ok(s) => s,
                 Err(_) => return (1, Err(SubmitFail::Refused)),
             };
-            let wrote = async {
-                stream.write_all(line.as_bytes()).await?;
-                stream.shutdown().await
-            }
-            .await;
+            let wrote = stream.write_all(line.as_bytes()).await;
+            // The line is already with the daemon once write_all succeeds; a failing half-close
+            // after that is not a lost event, so it must not be counted as write_failed.
+            let _ = stream.shutdown().await;
             (1, wrote.map_err(|_| SubmitFail::WriteFailed))
         }
         ClientMode::Retry => {
