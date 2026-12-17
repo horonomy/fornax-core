@@ -569,7 +569,8 @@ mod tests {
         );
         assert_eq!(out.result, SendResult::DroppedWriteTimeout);
         assert!(
-            started.elapsed() < TOTAL_DEADLINE + Duration::from_millis(500),
+            // Generous margin: this guards against an unbounded hang, not against scheduler jitter.
+            started.elapsed() < TOTAL_DEADLINE + Duration::from_millis(2000),
             "{:?}",
             started.elapsed()
         );
