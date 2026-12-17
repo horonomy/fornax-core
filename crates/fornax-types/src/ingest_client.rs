@@ -478,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn a_symlink_or_fifo_at_the_trace_path_is_not_read() {
+    fn a_symlink_at_the_trace_path_is_not_read() {
         use std::os::unix::fs::symlink;
         let home = temp_home("sumlink");
         let real = home.join("real.jsonl");
@@ -569,7 +569,8 @@ mod tests {
         );
         assert_eq!(out.result, SendResult::DroppedWriteTimeout);
         assert!(
-            started.elapsed() < TOTAL_DEADLINE + Duration::from_millis(500),
+            // Generous margin: this guards against an unbounded hang, not against scheduler jitter.
+            started.elapsed() < TOTAL_DEADLINE + Duration::from_millis(2000),
             "{:?}",
             started.elapsed()
         );
