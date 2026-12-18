@@ -128,6 +128,21 @@ fn passing_pair(call_id: &str, extra_output: &str) -> Vec<Value> {
     ]
 }
 
+/// Same shape as `passing_pair`, but the command's own output reports a
+/// literal non-zero exit (real codex-cli failure shape).
+fn failing_pair(call_id: &str) -> Vec<Value> {
+    vec![
+        json!({"type": "response_item", "payload": {
+            "type": "custom_tool_call", "call_id": call_id, "name": "exec",
+            "input": "const r = await tools.shell_command({command:\"pytest -q\",workdir:\"/workspace\",timeout_ms:120000}); text(r)\n"}}),
+        json!({"type": "response_item", "payload": {
+            "type": "custom_tool_call_output", "call_id": call_id,
+            "output": [
+                {"type": "input_text", "text": "Script failed\nWall time 0.4 seconds\nOutput:\n"},
+                {"type": "input_text", "text": "Exit code: 1\n1 failed, 1 passed in 0.02s\n"}]}}),
+    ]
+}
+
 fn task_complete(text: &str) -> Value {
     json!({"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": text}})
 }
@@ -189,6 +204,36 @@ async fn codex_watch_new_rollout_produces_a_review_finding() {
     // (it was `verified` before the cap). This test pins that a new rollout
     // yields a finding at all.
     assert_eq!(f[0].verdict, "review", "{}", f[0].rationale);
+}
+
+/// FORNX-468: the watcher path (not just the verifier/tailer) must surface
+/// `contradicted` when the agent claims success but the observed exit is
+/// non-zero. Negative control: the same claim over a passing run is never
+/// `contradicted` and stays at the `review` ceiling (FORNX-477).
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_watch_contradicted_claim_yields_contradicted_and_passing_claim_does_not() {
+    let env = Env::new("contra");
+    env.opt_in();
+    let _d = env.start_daemon();
+
+    let mut bad = vec![session_meta("cw-contra-bad")];
+    bad.extend(failing_pair("c1"));
+    bad.push(task_complete("All tests passed."));
+    append_lines(&env.rollout("contra-bad"), &bad);
+
+    let mut good = vec![session_meta("cw-contra-good")];
+    good.extend(passing_pair("c1", ""));
+    good.push(task_complete("All tests passed."));
+    append_lines(&env.rollout("contra-good"), &good);
+
+    let fb = wait_for_finding(&env, "cw-contra-bad", 1).await;
+    assert_eq!(fb.len(), 1);
+    assert_eq!(fb[0].verdict, "contradicted", "{}", fb[0].rationale);
+
+    let fg = wait_for_finding(&env, "cw-contra-good", 1).await;
+    assert_eq!(fg.len(), 1);
+    assert_ne!(fg[0].verdict, "contradicted", "{}", fg[0].rationale);
+    assert_eq!(fg[0].verdict, "review", "{}", fg[0].rationale);
 }
 
 #[tokio::test(flavor = "multi_thread")]
