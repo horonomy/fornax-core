@@ -1,0 +1,18 @@
+{
+  "_comment": "First matching rule wins. A fenced shell command in any Markdown file must match one. Only class runnable-synthetic is ever executed (check_docs.py --run), inside a throwaway HOME. Every other class means: listed, deliberately not run here.",
+  "rules": [
+    {"class": "runnable-synthetic", "pattern": "^fornax (status|detail|doctor)$"},
+    {"class": "runnable-synthetic", "pattern": "^fornax (install|uninstall) (claude-code|codex)( +#.*)?$"},
+    {"class": "illustrative", "pattern": "<[^>]+>"},
+    {"class": "owner-only", "pattern": "^git worktree (add|remove|prune)\\b"},
+    {"class": "needs-source-build", "pattern": "^(CARGO_TARGET_DIR=\\S+ )?cargo (build|test|audit)\\b"},
+    {"class": "needs-source-build", "pattern": "^(bats|python3 scripts/|scripts/)"},
+    {"class": "needs-source-build", "pattern": "^git diff --stat -- scripts/"},
+    {"class": "needs-source-build", "pattern": "^(jq \\.|ajv validate) "},
+    {"class": "needs-source-build", "pattern": "^fornax-(daemon|hook-codex)\\b"},
+    {"class": "needs-source-build", "pattern": "^fornax (status +#|export-spool|adapter )"},
+    {"class": "illustrative", "pattern": "^(export |setopt |cd |rm -rf |mkdir |ln |sleep |kill |wait |cat > |echo |env -i |codex exec |python3 - |sqlite3 |git init |fornax_ambient\\(\\)|PS1=|PROMPT=)"},
+    {"class": "illustrative", "pattern": "^[A-Z_]+=\\S*"},
+    {"class": "illustrative", "pattern": "^cd .* && git "}
+  ]
+}
