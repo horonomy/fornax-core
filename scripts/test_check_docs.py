@@ -1,8 +1,11 @@
+import io
 import json
+import os
 import stat
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -100,6 +103,77 @@ class Run(unittest.TestCase):
         problems = c.run_synthetic(root, rules, self.bin_dir(), ran)
         self.assertEqual(ran, [])
         self.assertIn("shell syntax", problems[0])
+
+
+class Isolation(unittest.TestCase):
+    """--run must not leak the real HOME or inherited environment to commands."""
+
+    def test_run_uses_throwaway_home_and_minimal_env(self):
+        d = Path(tempfile.mkdtemp())
+        dump = d / "env.txt"
+        tool = d / "tool"
+        tool.write_text(f'#!/bin/sh\n{{ echo "HOME=$HOME"; echo "FORNAX_HOME=$FORNAX_HOME"; env | cut -d= -f1; }} > {dump}\n')
+        tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+        rules = [{"class": "runnable-synthetic", "pattern": "^tool run$"}]
+        root = tree({"a.md": "```bash\ntool run\n```\n"})
+        os.environ["CHECK_DOCS_TEST_SENTINEL_TOKEN"] = "x"
+        try:
+            self.assertEqual(c.run_synthetic(root, rules, d), [])
+        finally:
+            del os.environ["CHECK_DOCS_TEST_SENTINEL_TOKEN"]
+        lines = dump.read_text().splitlines()
+        values = dict(x.split("=", 1) for x in lines if x.startswith(("HOME=", "FORNAX_HOME=")))
+        real_home = os.path.expanduser("~")
+        self.assertNotEqual(values["HOME"], real_home)
+        self.assertTrue(values["HOME"].startswith(tempfile.gettempdir()) or "check-docs-" in values["HOME"])
+        self.assertTrue(values["FORNAX_HOME"].startswith(values["HOME"]))
+        names = {x for x in lines if "=" not in x}
+        self.assertNotIn("CHECK_DOCS_TEST_SENTINEL_TOKEN", names)
+        self.assertLessEqual(
+            names - {"HOME", "FORNAX_HOME"},
+            {"PATH", "FORNAX_CLOUD_SYNC_ENABLED", "PWD", "SHLVL", "_", "OLDPWD"},
+        )
+
+
+class MainExitCodes(unittest.TestCase):
+    def run_main(self, argv, root, rules_path):
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return c.main(argv, root, rules_path)
+
+    def rules_file(self, body="{\"rules\": []}"):
+        path = Path(tempfile.mkdtemp()) / "rules.json"
+        path.write_text(body)
+        return path
+
+    def test_exit_0_when_clean(self):
+        root = tree({"a.md": "# A\n"})
+        self.assertEqual(self.run_main([], root, self.rules_file()), 0)
+
+    def test_exit_1_on_problem(self):
+        root = tree({"a.md": "[x](missing.md)\n"})
+        self.assertEqual(self.run_main([], root, self.rules_file()), 1)
+
+    def test_exit_2_when_rules_unreadable(self):
+        root = tree({"a.md": "# A\n"})
+        self.assertEqual(self.run_main([], root, Path(tempfile.mkdtemp()) / "nope.json"), 2)
+
+    def test_exit_2_when_run_has_no_argument(self):
+        root = tree({"a.md": "# A\n"})
+        self.assertEqual(self.run_main(["--run"], root, self.rules_file()), 2)
+
+
+class Parsing(unittest.TestCase):
+    def test_trailing_backslash_last_command_is_kept(self):
+        root = tree({"a.md": "```bash\ntool ok \\\n```\n"})
+        self.assertEqual([x[2] for x in c.fenced_commands(root)], ["tool ok"])
+
+    def test_console_fence_is_not_a_command_source(self):
+        root = tree({"a.md": "```console\nsome output\n```\n"})
+        self.assertEqual(c.fenced_commands(root), [])
+
+    def test_link_outside_repository_is_reported(self):
+        root = tree({"sub/a.md": "[x](../../outside.md)\n"})
+        self.assertTrue(any("outside the repository" in p for p in c.check_links(root)))
 
 
 if __name__ == "__main__":
