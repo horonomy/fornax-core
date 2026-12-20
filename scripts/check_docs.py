@@ -5,13 +5,14 @@
    existing file, and a `#anchor` into a Markdown file must match one of its
    headings (GitHub slug rules, approximated) or an explicit `<a id=...>`.
    External `http(s)` / `mailto` links are NOT checked (no network).
-2. Fenced commands: every command in a fence tagged bash/sh/zsh/shell/console
+2. Fenced commands: every command in a fence tagged bash/sh/zsh/shell
    must match a rule in `scripts/docs_command_rules.json`, which assigns it a
    class. A command with no rule fails, so a new documented command has to be
    classified on purpose. Untagged fences are treated as output and skipped.
 3. `--run BIN_DIR` (opt-in) executes ONLY commands whose rule class is
    `runnable-synthetic`, against the binaries in BIN_DIR, inside a throwaway
-   HOME / FORNAX_HOME on an unused port, and checks the exit code. It never
+   HOME / FORNAX_HOME with a minimal environment (no inherited variables other
+   than a fixed PATH), and checks the exit code. It never
    touches the real home directory and never runs any other class. A recipe or
    exercise that needs a live daemon, a model, the network, a build or an owner
    credential is classified, not run.
@@ -31,13 +32,26 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 RULES = Path(__file__).resolve().parent / "docs_command_rules.json"
-SKIP_DIRS = {"target", ".git", "node_modules", ".claude", ".codex"}
-SHELL_TAGS = {"bash", "sh", "zsh", "shell", "console"}
+SKIP_DIRS = {"target", ".git", "node_modules", ".claude", ".codex", ".venv", "venv", "__pycache__", "dist", "build"}
+SHELL_TAGS = {"bash", "sh", "zsh", "shell"}  # not console: its lines mix output with commands
 CLASSES = {"runnable-synthetic", "needs-source-build", "owner-only", "needs-production", "illustrative"}
 FENCE = re.compile(r"^\s*(```|~~~)\s*([\w-]*)")
 
 
 def md_files(root: Path) -> list[Path]:
+    """Tracked Markdown files (git ls-files); rglob fallback outside a checkout."""
+    try:
+        out = subprocess.run(
+            ["git", "ls-files", "-z", "--", "*.md"], cwd=root, capture_output=True, check=True
+        ).stdout.decode("utf-8")
+        names = [n for n in out.split("\0") if n]
+        if names:
+            return sorted(
+                root / n for n in names
+                if (root / n).is_file() and not set(Path(n).parts) & SKIP_DIRS
+            )
+    except (OSError, subprocess.CalledProcessError):
+        pass
     return sorted(
         p for p in root.rglob("*.md") if not set(p.relative_to(root).parts) & SKIP_DIRS
     )
@@ -81,16 +95,18 @@ def check_links(root: Path) -> list[str]:
     link = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
     for f in md_files(root):
         rel = f.relative_to(root)
-        for n, line in prose_lines(f.read_text(errors="replace")):
+        for n, line in prose_lines(f.read_text(encoding="utf-8", errors="replace")):
             for target in link.findall(re.sub(r"`[^`]*`", "", line)):
                 if re.match(r"^(https?:|mailto:)", target):
                     continue
                 path, _, frag = target.partition("#")
                 dest = f if not path else (f.parent / path).resolve()
-                if path and not dest.exists():
+                if path and not dest.is_relative_to(root.resolve()):
+                    problems.append(f"{rel}:{n}: link resolves outside the repository {target}")
+                elif path and not dest.exists():
                     problems.append(f"{rel}:{n}: broken link path {target}")
                 elif frag and dest.suffix == ".md" and dest.is_file():
-                    found = cache.setdefault(dest, anchors(dest.read_text(errors="replace")))
+                    found = cache.setdefault(dest, anchors(dest.read_text(encoding="utf-8", errors="replace")))
                     if frag.lower() not in found:
                         problems.append(f"{rel}:{n}: broken anchor {target}")
     return problems
@@ -112,7 +128,7 @@ def fenced_commands(root: Path) -> list[tuple[str, int, str]]:
     """(file, first line, command) for every command in a shell-tagged fence."""
     out: list[tuple[str, int, str]] = []
     for f in md_files(root):
-        lines = f.read_text(errors="replace").splitlines()
+        lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
         i = 0
         while i < len(lines):
             m = FENCE.match(lines[i])
@@ -140,6 +156,8 @@ def fenced_commands(root: Path) -> list[tuple[str, int, str]]:
                     heredoc = here.group(1) if here else None
                     out.append((str(f.relative_to(root)), start, cmd))
                     buf, start = "", 0
+                if buf:  # fence ends on a continuation line: keep the command
+                    out.append((str(f.relative_to(root)), start, normalize(buf)))
             i = j + 1
     return out
 
@@ -205,13 +223,13 @@ def run_synthetic(root: Path, rules: list[dict], bin_dir: Path, ran: list[str] |
     return problems
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list[str], root: Path = ROOT, rules_path: Path = RULES) -> int:
     try:
-        rules = load_rules()
-        problems = check_links(ROOT) + check_commands(ROOT, rules)
+        rules = load_rules(rules_path)
+        problems = check_links(root) + check_commands(root, rules)
         if "--run" in argv:
             ran: list[str] = []
-            problems += run_synthetic(ROOT, rules, Path(argv[argv.index("--run") + 1]).resolve(), ran)
+            problems += run_synthetic(root, rules, Path(argv[argv.index("--run") + 1]).resolve(), ran)
             print(f"ran {len(ran)} runnable-synthetic command(s):", *ran, sep="\n  ")
     except (OSError, ValueError, KeyError, IndexError, json.JSONDecodeError, re.error) as exc:
         print(f"check cannot run: {exc}", file=sys.stderr)
