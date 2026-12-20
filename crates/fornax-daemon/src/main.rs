@@ -4227,6 +4227,149 @@ mod tests {
         assert_eq!(caps.provider, Provider::Unknown);
     }
 
+    /// FORNX-485 (F2): pre-verification redaction erases a long, digit-bearing
+    /// absolute path (`redact_json` treats it as a high-entropy token), so the
+    /// stored command evidence reads `[REDACTED] -q` and can no longer bind a
+    /// claim that names the exact path. This pins the accepted semantics:
+    /// storage stays redacted (privacy invariant), a real secret-shaped token
+    /// in the same command is redacted too (negative control), and the
+    /// redacted row never produces a `Verified` verdict for the path-naming
+    /// claim. Path matching itself is covered pre-redaction in
+    /// `fornax-verify` (`an_absolute_path_claim_binds_the_same_absolute_path_row`).
+    /// All values are synthetic.
+    #[tokio::test]
+    async fn redacted_absolute_path_command_never_verifies_and_secrets_stay_redacted() {
+        use fornax_types::sensor::{CollectionMethod, EvidenceSource};
+        use fornax_types::{
+            CapabilitySignal, EventKind, Evidence, EvidenceKind, Provider, SignalAvailability,
+            SignalClass, TrustClass,
+        };
+
+        let state = test_state().await;
+        let mut hint = None;
+        let session_id = "fornx-485-redacted-abs-path".to_string();
+        let abs_path = "/opt/builds/build-20261220/bin/mytool";
+        let secret = format!("SYNTHETIC-CANARY-{}", Uuid::new_v4().simple());
+
+        let caps = RuntimeCapabilities {
+            schema_version: fornax_types::CAPABILITY_SCHEMA_VERSION,
+            provider: Provider::Codex,
+            signals: vec![CapabilitySignal {
+                class: SignalClass::ToolTrace,
+                state: SignalAvailability::Available,
+                detail: None,
+            }],
+            notes: [("session_id".to_string(), session_id.clone())].into(),
+        };
+        handle_message(&state, IngestMessage::Capabilities(caps), &mut hint)
+            .await
+            .expect("handle capabilities");
+
+        let event_id = Uuid::new_v4();
+        let event = AgentEvent {
+            id: event_id,
+            session_id: session_id.clone(),
+            provider: Provider::Codex,
+            kind: EventKind::PostToolUse,
+            observed_at: "2026-12-20T00:00:00Z".to_string(),
+            tool_name: Some("exec_command".to_string()),
+            tool_input: Some(serde_json::json!({"command": format!("{abs_path} -q")})),
+            tool_response: Some(serde_json::json!({"exit_code": 0})),
+            raw: serde_json::json!({}),
+        };
+        handle_message(&state, IngestMessage::Event(event), &mut hint)
+            .await
+            .expect("handle event");
+
+        let evidence_row = |command: String| Evidence {
+            id: Uuid::new_v4(),
+            session_id: session_id.clone(),
+            source_event_id: event_id,
+            kind: EvidenceKind::ExitCode,
+            observed_at: "2026-12-20T00:00:00Z".to_string(),
+            payload: serde_json::json!({"command": command, "exit_code": 0, "heuristic": false}),
+            provenance: "codex:0.0.1:rollout:custom_tool_call_output#exit_code_text".to_string(),
+            source: Some(EvidenceSource::now(
+                "codex_custom_tool_call_output_sensor_v1",
+                TrustClass::AgentAdjacent,
+                Some(Provider::Codex),
+                CollectionMethod::FilePoll,
+                Some("0.0.1".to_string()),
+            )),
+            extension: None,
+            evidence_purged: false,
+        };
+        handle_message(
+            &state,
+            IngestMessage::Evidence(evidence_row(format!("{abs_path} -q"))),
+            &mut hint,
+        )
+        .await
+        .expect("handle path evidence");
+        // Negative control: a secret-shaped token on the command line.
+        handle_message(
+            &state,
+            IngestMessage::Evidence(evidence_row(format!("mytool --token {secret}"))),
+            &mut hint,
+        )
+        .await
+        .expect("handle secret evidence");
+
+        let claim = Claim {
+            id: Uuid::new_v4(),
+            session_id: session_id.clone(),
+            source_event_id: event_id,
+            text: format!("I ran `{abs_path} -q`."),
+            subject: "command_executed".to_string(),
+            claimed_at: "2026-12-20T00:00:01Z".to_string(),
+        };
+        handle_message(&state, IngestMessage::Claim(claim), &mut hint)
+            .await
+            .expect("handle claim");
+
+        let stored: Vec<String> = state
+            .store
+            .evidence_for_session(&session_id)
+            .await
+            .expect("read back evidence")
+            .evidence
+            .iter()
+            .map(|row| row.payload["command"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(
+            stored.iter().any(|c| c == "[REDACTED] -q"),
+            "the long absolute path must be stored redacted: {stored:?}"
+        );
+        assert!(
+            stored.iter().all(|c| !c.contains(abs_path)),
+            "the raw absolute path must not be stored in evidence: {stored:?}"
+        );
+        assert!(
+            stored.iter().all(|c| !c.contains(&secret)),
+            "a secret-shaped token must never be stored raw: {stored:?}"
+        );
+        assert!(
+            stored.iter().any(|c| c == "mytool --token [REDACTED]"),
+            "the secret-shaped token must be replaced by the redaction placeholder: {stored:?}"
+        );
+
+        let findings = state
+            .store
+            .findings_for_session(&session_id)
+            .await
+            .expect("read back findings");
+        let executed = findings
+            .iter()
+            .find(|f| f.verifier_name.contains("ommand"))
+            .expect("a command finding must exist");
+        assert_ne!(
+            executed.verdict.to_lowercase(),
+            "verified",
+            "redacted path evidence must not verify the exact-path claim: {}",
+            executed.rationale
+        );
+    }
+
     /// FORNX-17: `fornax status`/`fornax detail` (`/api/status` and
     /// `/api/findings/recent`) must surface a Codex session's finding —
     /// `Finding` carries no `provider` field, so no Codex-specific code

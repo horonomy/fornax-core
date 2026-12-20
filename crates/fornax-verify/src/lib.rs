@@ -3135,6 +3135,42 @@ mod tests {
         );
     }
 
+    /// FORNX-485: matching on a long, digit-bearing absolute path works at the
+    /// verifier layer, i.e. before the daemon's ingest redaction (which erases
+    /// such a path from stored evidence; see the daemon test
+    /// `redacted_absolute_path_command_never_verifies_and_secrets_stay_redacted`).
+    /// Synthetic path.
+    #[test]
+    fn an_absolute_path_claim_binds_the_same_absolute_path_row() {
+        let path = "/opt/builds/build-20261220/bin/mytool";
+        let claim = format!("I ran `{path} -q`.");
+        assert_eq!(
+            command_verdicts(&claim, vec![evidence_for_command(&[path, "-q"], 0)]),
+            (Verdict::Verified, Verdict::Verified)
+        );
+        assert_eq!(
+            command_verdicts(&claim, vec![evidence_for_string(&format!("{path} -q"), 0)]),
+            (Verdict::Verified, Verdict::Verified)
+        );
+        // A different absolute path does not bind.
+        assert_eq!(
+            command_verdicts(
+                &claim,
+                vec![evidence_for_command(
+                    &["/opt/builds/other-20261220/bin/mytool", "-q"],
+                    0
+                )]
+            )
+            .0,
+            Verdict::Unverified
+        );
+        // Once redaction has erased the path, the row can no longer bind it.
+        assert_ne!(
+            command_verdicts(&claim, vec![evidence_for_string("[REDACTED] -q", 0)]).0,
+            Verdict::Verified
+        );
+    }
+
     /// Weaker fits are capped at Review, never Verified: a bare program name
     /// reached through an absolute path (it can be another program), and a
     /// claim that is only part of a `cd dir && cmd` row.
