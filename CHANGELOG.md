@@ -44,6 +44,9 @@ claims more than the recorded evidence supports.
   so a downloaded release needs no `PATH` entry; otherwise the bare name is
   written with a warning, unless an existing working absolute entry is kept
   (also with a warning). Re-running install updates existing entries in place.
+  The bare name is also written when the running binary's own path cannot be
+  resolved or has no directory. Not verified on a real Claude Code host
+  (FORNX-470); see the release notes for the full fallback conditions.
 - **An accurate scoped or mixed test report is no longer marked Contradicted**
   (FORNX-499, found by the FORNX-470 real-host run). A claim naming a test file
   ("Tests passed for test_ok.py") is judged against the latest run of that file,
