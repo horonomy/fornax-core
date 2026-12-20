@@ -47,6 +47,14 @@ claims more than the recorded evidence supports.
   The bare name is also written when the running binary's own path cannot be
   resolved or has no directory. Not verified on a real Claude Code host
   (FORNX-470); see the release notes for the full fallback conditions.
+- **A blank `session` query on `GET /api/status` is treated as absent**
+  (FORNX-465 follow-up). An empty or whitespace-only `?session=` now gets the
+  host-wide answer instead of an empty session reading.
+- **The retention sweep audits each in-place purge and hard delete**
+  (FORNX-467). An event or claim row that cannot be deleted is purged in place,
+  and each such purge or hard delete is recorded as a `record_purged` audit
+  entry holding only the table, the row id and deleted-vs-purged-in-place,
+  never any content, written atomically with the purge.
 - **An accurate scoped or mixed test report is no longer marked Contradicted**
   (FORNX-499, found by the FORNX-470 real-host run). A claim naming a test file
   ("Tests passed for test_ok.py") is judged against the latest run of that file,
