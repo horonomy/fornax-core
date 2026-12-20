@@ -40,9 +40,10 @@ claims more than the recorded evidence supports.
 
 - **`fornax install claude-code` pins the absolute hook path** (FORNX-486).
   The hook entries use the `fornax-hook-claude` beside the running `fornax`
-  when it is executable and shell-safe, so a downloaded release needs no
-  `PATH` entry; otherwise the bare name is written with a warning. Re-running
-  install updates existing entries in place.
+  when it is executable, shell-safe and passes the ownership/writability check,
+  so a downloaded release needs no `PATH` entry; otherwise the bare name is
+  written with a warning, unless an existing working absolute entry is kept
+  (also with a warning). Re-running install updates existing entries in place.
 - **An accurate scoped or mixed test report is no longer marked Contradicted**
   (FORNX-499, found by the FORNX-470 real-host run). A claim naming a test file
   ("Tests passed for test_ok.py") is judged against the latest run of that file,
