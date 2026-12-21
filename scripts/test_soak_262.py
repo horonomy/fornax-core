@@ -1,0 +1,219 @@
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import soak_262 as s
+
+THR_NONE = {"max_rss_growth_pct": None, "max_fd_growth": None, "max_thread_growth": None, "max_p99_ms": None}
+NO_LOSS = {"lost": 0, "missing_in_store": 0, "unresolved_misses": 0}
+
+
+def samples(rss, fds=None, threads=None):
+    n = len(rss)
+    return [{"rss_kb": r, "fds": (fds or [10] * n)[i], "threads": (threads or [8] * n)[i]}
+            for i, r in enumerate(rss)]
+
+
+def by_name(results):
+    return {r["name"]: r for r in results}
+
+
+class Thresholds(unittest.TestCase):
+    def test_flat_run_passes(self):
+        r = s.evaluate_thresholds(samples([1000] * 10), NO_LOSS, 7.0,
+                                  {"max_rss_growth_pct": 5, "max_fd_growth": 2, "max_thread_growth": 2, "max_p99_ms": 10}, 5)
+        self.assertEqual(s.exit_code_for(r), s.EXIT_PASS)
+        self.assertTrue(all(x["status"] == "PASS" for x in r))
+
+    def test_rss_growth_breach(self):
+        r = by_name(s.evaluate_thresholds(samples([1000] * 5 + [1500] * 5), NO_LOSS, 7.0,
+                                          {**THR_NONE, "max_rss_growth_pct": 10}, 5))
+        self.assertEqual(r["rss_growth_pct"]["status"], "FAIL")
+        self.assertAlmostEqual(r["rss_growth_pct"]["observed"], 50.0)
+
+    def test_fd_growth_breach(self):
+        fds = [10] * 5 + [40] * 5
+        res = s.evaluate_thresholds(samples([1000] * 10, fds=fds), NO_LOSS, 7.0, {**THR_NONE, "max_fd_growth": 5}, 5)
+        self.assertEqual(by_name(res)["fd_growth"]["status"], "FAIL")
+        self.assertEqual(s.exit_code_for(res), s.EXIT_BREACH)
+
+    def test_thread_growth_breach(self):
+        th = [8] * 5 + [20] * 5
+        res = by_name(s.evaluate_thresholds(samples([1000] * 10, threads=th), NO_LOSS, 7.0,
+                                            {**THR_NONE, "max_thread_growth": 3}, 5))
+        self.assertEqual(res["thread_growth"]["status"], "FAIL")
+
+    def test_loss_breach_always_enforced(self):
+        res = s.evaluate_thresholds(samples([1000] * 10), {**NO_LOSS, "missing_in_store": 1}, 7.0, THR_NONE, 5)
+        self.assertEqual(by_name(res)["zero_loss"]["status"], "FAIL")
+        self.assertEqual(s.exit_code_for(res), s.EXIT_BREACH)
+
+    def test_p99_ceiling_breach(self):
+        res = by_name(s.evaluate_thresholds(samples([1000] * 10), NO_LOSS, 50.0, {**THR_NONE, "max_p99_ms": 20}, 5))
+        self.assertEqual(res["p99_ms"]["status"], "FAIL")
+
+    def test_too_few_samples_is_not_evaluated_and_breaches(self):
+        res = s.evaluate_thresholds(samples([1000] * 3), NO_LOSS, 7.0, {**THR_NONE, "max_rss_growth_pct": 10}, 5)
+        self.assertEqual(by_name(res)["rss_growth_pct"]["status"], "NOT_EVALUATED")
+        self.assertEqual(s.exit_code_for(res), s.EXIT_BREACH)
+
+    def test_unset_thresholds_are_not_enforced(self):
+        res = s.evaluate_thresholds(samples([1000, 9000] * 5), NO_LOSS, 7.0, THR_NONE, 5)
+        self.assertEqual(s.exit_code_for(res), s.EXIT_PASS)
+        self.assertEqual(by_name(res)["rss_growth_pct"]["status"], "not_set")
+
+    def test_percentile(self):
+        self.assertEqual(s.percentile([], 99), None)
+        self.assertEqual(s.percentile([1, 2, 3, 4, 5], 50), 3)
+        self.assertEqual(s.percentile(list(range(1, 101)), 99), 99)
+
+
+class Args(unittest.TestCase):
+    def parse(self, *extra, daemon=sys.executable, harness=sys.executable, dur="10"):
+        a = s.build_parser().parse_args(["--daemon", daemon, "--load-harness", harness, "--duration-s", dur,
+                                         "--out-dir", "/tmp/x", *extra])
+        s.validate_args(a)
+        return a
+
+    def test_valid(self):
+        self.assertEqual(self.parse().duration_s, 10)
+
+    def test_missing_binary_rejected(self):
+        with self.assertRaises(s.UsageError):
+            self.parse(daemon="/nonexistent/daemon")
+
+    def test_bad_values_rejected(self):
+        for bad in (["--sample-interval-s", "0"], ["--chunk-events", "0"], ["--rate-eps", "-1"],
+                    ["--max-rss-growth-pct", "-1"], ["--sample-interval-s", "99"], ["--min-samples", "1"]):
+            with self.subTest(bad=bad), self.assertRaises(s.UsageError):
+                self.parse(*bad)
+        with self.assertRaises(s.UsageError):
+            self.parse(dur="0")
+
+    def test_main_usage_exit_code(self):
+        self.assertEqual(s.main(["--daemon", "/nope", "--load-harness", "/nope", "--duration-s", "5",
+                                 "--out-dir", "/tmp/x"]), s.EXIT_USAGE)
+
+
+class Report(unittest.TestCase):
+    def test_markdown_states_scope_and_rows(self):
+        rep = {"verdict": "PASS", "label": "t", "git": {"rev": "abc", "dirty": False},
+               "binaries": {"daemon_sha256": "d", "load_harness_sha256": "h"}, "host": "x", "started_utc": "z",
+               "parameters": {"duration_s": 1}, "actual_duration_s": 1.0,
+               "totals": {"submitted": 1}, "thresholds": [{"name": "zero_loss", "status": "PASS", "observed": 0, "limit": 0}],
+               "samples": [{"t_s": 1.0}], "notes": ["n"]}
+        md = s.render_markdown(rep)
+        self.assertIn("not the required soak", md)
+        self.assertIn("| zero_loss | PASS | 0 | 0 |", md)
+        self.assertIn("`abc`", md)
+
+
+STUB_DAEMON = '''#!{py}
+import os, signal, socket, sqlite3, sys, time
+home = os.environ["FORNAX_HOME"]
+c = sqlite3.connect(home + "/fornax.db"); c.execute("create table agent_events(id text primary key)"); c.commit(); c.close()
+srv = socket.socket(socket.AF_UNIX); srv.bind(home + "/fornax.sock"); srv.listen(8)
+signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+while True: time.sleep(0.1)
+'''
+
+STUB_HARNESS = '''#!{py}
+import json, sqlite3, sys, uuid
+a = sys.argv; g = lambda f: a[a.index(f) + 1]
+home, n = g("--fornax-home"), int(g("--count"))
+drop = {drop}
+ids = [str(uuid.uuid4()) for _ in range(n)]
+c = sqlite3.connect(home + "/fornax.db")
+for i in ids[: n - drop]: c.execute("insert into agent_events values (?)", (i,))
+c.commit(); c.close()
+with open(g("--ledger"), "w") as f:
+    for i in ids: f.write(json.dumps({{"id": i, "outcome": "within_budget", "latency_ms": 5.0}}) + "\\n")
+json.dump({{"submitted": n, "committed": n, "p50_ms": 5.0, "p99_ms": 6.0}}, open(g("--out"), "w"))
+sys.exit(0)
+'''
+
+
+def write_exe(path: Path, body: str) -> Path:
+    path.write_text(body)
+    path.chmod(0o755)
+    return path
+
+
+class Orchestration(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.daemon = write_exe(self.tmp / "daemon", STUB_DAEMON.format(py=sys.executable))
+
+    def harness(self, drop):
+        return write_exe(self.tmp / "harness", STUB_HARNESS.format(py=sys.executable, drop=drop))
+
+    def run_main(self, drop, *extra):
+        out = self.tmp / "out"
+        code = s.main(["--daemon", str(self.daemon), "--load-harness", str(self.harness(drop)), "--duration-s", "2",
+                       "--sample-interval-s", "0.5", "--chunk-events", "10", "--out-dir", str(out), *extra])
+        return code, out
+
+    @staticmethod
+    def leftover_homes():
+        return {p for p in Path("/tmp").glob("fx262-*")}
+
+    def test_clean_run_passes_writes_reports_and_cleans_up(self):
+        before = self.leftover_homes()
+        code, out = self.run_main(0, "--min-samples", "3", "--max-fd-growth", "50")
+        self.assertEqual(code, s.EXIT_PASS)
+        rep = json.loads((out / "soak-report.json").read_text())
+        self.assertEqual(rep["totals"]["missing_in_store"], 0)
+        self.assertGreater(rep["totals"]["submitted"], 0)
+        self.assertEqual(rep["totals"]["submitted"], rep["totals"]["committed"])
+        self.assertTrue((out / "soak-report.md").is_file())
+        self.assertEqual(len(rep["binaries"]["daemon_sha256"]), 64)
+        self.assertEqual(self.leftover_homes(), before)
+
+    def test_loss_is_detected_via_store_reconciliation(self):
+        code, out = self.run_main(1, "--min-samples", "3")
+        self.assertEqual(code, s.EXIT_BREACH)
+        rep = json.loads((out / "soak-report.json").read_text())
+        self.assertGreater(rep["totals"]["missing_in_store"], 0)
+        self.assertEqual(rep["verdict"], "THRESHOLD_BREACH")
+
+    def test_sigterm_cleans_up_own_daemon_and_home(self):
+        before = self.leftover_homes()
+        h = self.harness(0)
+        proc = subprocess.Popen([sys.executable, str(Path(s.__file__)), "--daemon", str(self.daemon),
+                                 "--load-harness", str(h), "--duration-s", "60", "--out-dir", str(self.tmp / "o2")],
+                                stderr=subprocess.DEVNULL)
+        deadline = time.time() + 15
+        while time.time() < deadline and self.leftover_homes() == before:
+            time.sleep(0.1)
+        self.assertNotEqual(self.leftover_homes(), before, "daemon home never appeared")
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=30)
+        self.assertEqual(proc.returncode, s.EXIT_RUN_ERROR)
+        self.assertEqual(self.leftover_homes(), before)
+
+
+@unittest.skipUnless(os.environ.get("FORNAX_SOAK_DAEMON") and os.environ.get("FORNAX_SOAK_LOAD_HARNESS"),
+                     "NOT_RUN: set FORNAX_SOAK_DAEMON and FORNAX_SOAK_LOAD_HARNESS to real release binaries")
+class RealSmoke(unittest.TestCase):
+    def test_short_real_run(self):
+        out = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, out, True)
+        code = s.main(["--daemon", os.environ["FORNAX_SOAK_DAEMON"], "--load-harness",
+                       os.environ["FORNAX_SOAK_LOAD_HARNESS"], "--duration-s", "8", "--sample-interval-s", "1",
+                       "--out-dir", str(out)])
+        self.assertEqual(code, s.EXIT_PASS)
+        rep = json.loads((out / "soak-report.json").read_text())
+        self.assertEqual(rep["totals"]["missing_in_store"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
