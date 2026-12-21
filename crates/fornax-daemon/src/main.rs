@@ -760,6 +760,45 @@ fn is_fd_exhaustion(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(12) | Some(23) | Some(24)) || e.raw_os_error() == Some(ENOBUFS)
 }
 
+/// Minimum spacing between "max inflight connections" WARN lines. A burst that
+/// saturates the cap can hit the accept loop thousands of times per second.
+const SATURATION_WARN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Rate limiter for a repetitive WARN: the first event is emitted at once;
+/// later events inside `interval` are only counted, and the next event after
+/// the window is emitted together with that count so nothing is lost silently.
+/// The clock is passed in so tests need no sleeping.
+struct RateLimitedWarn {
+    interval: Duration,
+    last_emit: Option<std::time::Instant>,
+    suppressed: u64,
+}
+
+impl RateLimitedWarn {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_emit: None,
+            suppressed: 0,
+        }
+    }
+
+    /// Records one event at `now`. Returns `Some(suppressed_since_last_emit)`
+    /// when the caller should log, `None` when it should stay quiet.
+    fn observe(&mut self, now: std::time::Instant) -> Option<u64> {
+        match self.last_emit {
+            Some(last) if now.saturating_duration_since(last) < self.interval => {
+                self.suppressed += 1;
+                None
+            }
+            _ => {
+                self.last_emit = Some(now);
+                Some(std::mem::take(&mut self.suppressed))
+            }
+        }
+    }
+}
+
 /// The accept loop, with `accept` injected so a test can fail it on demand.
 ///
 /// A failed accept (fd exhaustion, an aborted connection) is retried after a
@@ -778,6 +817,7 @@ where
 {
     let mut consecutive: u32 = 0;
     let mut streak_is_exhaustion = false;
+    let mut saturation_warn = RateLimitedWarn::new(SATURATION_WARN_INTERVAL);
     loop {
         let inflight = state.inflight.clone();
         let permit = match inflight.clone().try_acquire_owned() {
@@ -787,10 +827,16 @@ where
                     .ingest
                     .inflight_saturations
                     .fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(
-                    cap = MAX_INFLIGHT_CONNECTIONS,
-                    "UDS ingest at max inflight connections; accept is now blocked until one closes"
-                );
+                // Every saturation is still counted above; only the log line
+                // is rate-limited, so a sustained burst is one WARN per window
+                // (carrying the suppressed count), not one per accept.
+                if let Some(suppressed) = saturation_warn.observe(std::time::Instant::now()) {
+                    tracing::warn!(
+                        cap = MAX_INFLIGHT_CONNECTIONS,
+                        suppressed_since_last_warn = suppressed,
+                        "UDS ingest at max inflight connections; accept is now blocked until one closes"
+                    );
+                }
                 inflight
                     .acquire_owned()
                     .await
@@ -3709,6 +3755,48 @@ fn html_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limited_warn_emits_first_event_with_zero_suppressed() {
+        let mut w = RateLimitedWarn::new(Duration::from_secs(5));
+        assert_eq!(w.observe(std::time::Instant::now()), Some(0));
+    }
+
+    #[test]
+    fn rate_limited_warn_suppresses_and_counts_within_window() {
+        let t0 = std::time::Instant::now();
+        let mut w = RateLimitedWarn::new(Duration::from_secs(5));
+        assert_eq!(w.observe(t0), Some(0));
+        for ms in [1u64, 100, 2_000, 4_999] {
+            assert_eq!(w.observe(t0 + Duration::from_millis(ms)), None);
+        }
+    }
+
+    #[test]
+    fn rate_limited_warn_reports_suppressed_count_after_window_then_resets() {
+        let t0 = std::time::Instant::now();
+        let mut w = RateLimitedWarn::new(Duration::from_secs(5));
+        assert_eq!(w.observe(t0), Some(0));
+        for ms in [10u64, 20, 30] {
+            assert_eq!(w.observe(t0 + Duration::from_millis(ms)), None);
+        }
+        // Window boundary is inclusive of the interval: exactly 5 s emits.
+        assert_eq!(w.observe(t0 + Duration::from_secs(5)), Some(3));
+        // Counter reset and the window restarted from the new emission.
+        assert_eq!(w.observe(t0 + Duration::from_secs(6)), None);
+        assert_eq!(w.observe(t0 + Duration::from_secs(10)), Some(1));
+        assert_eq!(w.observe(t0 + Duration::from_secs(15)), Some(0));
+    }
+
+    #[test]
+    fn rate_limited_warn_tolerates_a_clock_that_does_not_advance_or_goes_back() {
+        let t0 = std::time::Instant::now() + Duration::from_secs(60);
+        let mut w = RateLimitedWarn::new(Duration::from_secs(5));
+        assert_eq!(w.observe(t0), Some(0));
+        assert_eq!(w.observe(t0), None);
+        assert_eq!(w.observe(t0 - Duration::from_secs(30)), None);
+        assert_eq!(w.observe(t0 + Duration::from_secs(5)), Some(2));
+    }
     use fornax_types::{AgentEvent, Claim, EventKind, Provider};
     use uuid::Uuid;
 
