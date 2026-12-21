@@ -414,7 +414,8 @@ def reconcile(db: Path, ledgers: list[Path], integrity_failures: int = 0) -> tup
         for line in p.read_text().splitlines():
             r = json.loads(line)
             outcomes[r["id"]] = r["outcome"]
-            if r.get("outcome") == "within_budget" and r.get("latency_ms") is not None:
+            # "late" events committed past the timeout: they are the slowest, so they must count toward p99.
+            if r.get("outcome") in ("within_budget", "late") and r.get("latency_ms") is not None:
                 lat.append(float(r["latency_ms"]))
     unresolved = integrity_failures + sum(1 for o in outcomes.values() if o == "unresolved_miss")
     not_admitted = {"submit_error", "refused_at_connect", "write_failed"}
@@ -452,7 +453,7 @@ def main(argv: list[str] | None = None) -> int:
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     try:
         result = run.execute()
-    except (RunError, KeyboardInterrupt, OSError, ValueError) as e:
+    except (RunError, KeyboardInterrupt, OSError, ValueError, KeyError, sqlite3.Error) as e:
         print(f"run error: {e}", file=sys.stderr)
         return EXIT_RUN_ERROR
     finally:
