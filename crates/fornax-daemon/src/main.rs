@@ -3755,6 +3755,48 @@ fn html_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limited_warn_emits_first_event_with_zero_suppressed() {
+        let mut w = RateLimitedWarn::new(Duration::from_secs(5));
+        assert_eq!(w.observe(std::time::Instant::now()), Some(0));
+    }
+
+    #[test]
+    fn rate_limited_warn_suppresses_and_counts_within_window() {
+        let t0 = std::time::Instant::now();
+        let mut w = RateLimitedWarn::new(Duration::from_secs(5));
+        assert_eq!(w.observe(t0), Some(0));
+        for ms in [1u64, 100, 2_000, 4_999] {
+            assert_eq!(w.observe(t0 + Duration::from_millis(ms)), None);
+        }
+    }
+
+    #[test]
+    fn rate_limited_warn_reports_suppressed_count_after_window_then_resets() {
+        let t0 = std::time::Instant::now();
+        let mut w = RateLimitedWarn::new(Duration::from_secs(5));
+        assert_eq!(w.observe(t0), Some(0));
+        for ms in [10u64, 20, 30] {
+            assert_eq!(w.observe(t0 + Duration::from_millis(ms)), None);
+        }
+        // Window boundary is inclusive of the interval: exactly 5 s emits.
+        assert_eq!(w.observe(t0 + Duration::from_secs(5)), Some(3));
+        // Counter reset and the window restarted from the new emission.
+        assert_eq!(w.observe(t0 + Duration::from_secs(6)), None);
+        assert_eq!(w.observe(t0 + Duration::from_secs(10)), Some(1));
+        assert_eq!(w.observe(t0 + Duration::from_secs(15)), Some(0));
+    }
+
+    #[test]
+    fn rate_limited_warn_tolerates_a_clock_that_does_not_advance_or_goes_back() {
+        let t0 = std::time::Instant::now() + Duration::from_secs(60);
+        let mut w = RateLimitedWarn::new(Duration::from_secs(5));
+        assert_eq!(w.observe(t0), Some(0));
+        assert_eq!(w.observe(t0), None);
+        assert_eq!(w.observe(t0 - Duration::from_secs(30)), None);
+        assert_eq!(w.observe(t0 + Duration::from_secs(5)), Some(2));
+    }
     use fornax_types::{AgentEvent, Claim, EventKind, Provider};
     use uuid::Uuid;
 
