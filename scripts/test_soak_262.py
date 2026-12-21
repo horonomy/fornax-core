@@ -185,6 +185,14 @@ class Orchestration(unittest.TestCase):
         self.assertGreater(rep["totals"]["missing_in_store"], 0)
         self.assertEqual(rep["verdict"], "THRESHOLD_BREACH")
 
+    def test_reconcile_store_error_is_run_error_not_breach(self):
+        import sqlite3 as sq
+        from unittest import mock
+        with mock.patch.object(s, "reconcile", side_effect=sq.OperationalError("no such table: agent_events")):
+            code, out = self.run_main(0, "--min-samples", "3")
+        self.assertEqual(code, s.EXIT_RUN_ERROR)
+        self.assertFalse((out / "soak-report.json").exists())
+
     def test_sigterm_cleans_up_own_daemon_and_home(self):
         before = self.leftover_homes()
         h = self.harness(0)
@@ -199,6 +207,42 @@ class Orchestration(unittest.TestCase):
         proc.wait(timeout=30)
         self.assertEqual(proc.returncode, s.EXIT_RUN_ERROR)
         self.assertEqual(self.leftover_homes(), before)
+
+
+class Reconcile(unittest.TestCase):
+    def _db(self, d, ids):
+        import sqlite3 as sq
+        db = Path(d) / "fornax.db"
+        con = sq.connect(db)
+        con.execute("CREATE TABLE agent_events (id TEXT)")
+        con.executemany("INSERT INTO agent_events VALUES (?)", [(i,) for i in ids])
+        con.commit()
+        con.close()
+        return db
+
+    def _ledger(self, d, rows):
+        p = Path(d) / "ledger.jsonl"
+        p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        return p
+
+    def test_late_events_count_toward_p99(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows = [{"id": f"e{i}", "outcome": "within_budget", "latency_ms": 1.0} for i in range(90)]
+            rows += [{"id": f"l{i}", "outcome": "late", "latency_ms": 900.0} for i in range(10)]
+            db = self._db(d, [r["id"] for r in rows])
+            totals, loss = s.reconcile(db, [self._ledger(d, rows)])
+            self.assertGreaterEqual(totals["p99_ms"], 900.0)
+            self.assertEqual(loss["missing_in_store"], 0)
+
+    def test_missing_event_is_loss_and_unadmitted_is_not(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows = [{"id": "a", "outcome": "within_budget", "latency_ms": 1.0},
+                    {"id": "b", "outcome": "within_budget", "latency_ms": 1.0},
+                    {"id": "c", "outcome": "refused_at_connect"}]
+            db = self._db(d, ["a"])
+            totals, loss = s.reconcile(db, [self._ledger(d, rows)])
+            self.assertEqual(loss["missing_in_store"], 1)
+            self.assertEqual(totals["submit_errors"], 1)
 
 
 @unittest.skipUnless(os.environ.get("FORNAX_SOAK_DAEMON") and os.environ.get("FORNAX_SOAK_LOAD_HARNESS"),
