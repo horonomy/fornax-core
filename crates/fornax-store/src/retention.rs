@@ -2362,6 +2362,103 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// FORNX-467 AC2/AC3 (FORNX-486 item 3): an expired claim that no finding
+    /// references is hard-deleted, and that Claims/Deleted branch is audited with
+    /// exactly one `RecordPurged` whose target is that claim and whose disposition
+    /// is `deleted`. Only the claim has expired (its source event is recent), so
+    /// nothing else is swept; the audit payloads carry no raw text and the chain
+    /// stays valid.
+    #[tokio::test]
+    async fn sweep_audits_a_hard_deleted_unreferenced_claim_without_raw_text() {
+        use crate::audit_ledger::ChainVerification;
+        use fornax_types::{AgentEvent, AuditAction, AuditTarget, Claim, EventKind, Provider};
+        const CANARY: &str = "RAW-CLAIM-CANARY-5e7a";
+        let path = std::env::temp_dir().join(format!(
+            "fornax-retention-claim-delete-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let store = Store::open(&path).await.expect("open db");
+        let now = Utc::now();
+        let old = (now - chrono::Duration::days(40)).to_rfc3339();
+        let event = AgentEvent {
+            id: uuid::Uuid::new_v4(),
+            session_id: "s-claim".into(),
+            provider: Provider::ClaudeCode,
+            kind: EventKind::PostToolUse,
+            observed_at: now.to_rfc3339(),
+            tool_name: Some("Bash".into()),
+            tool_input: None,
+            tool_response: None,
+            raw: serde_json::json!({}),
+        };
+        store.insert_event(&event).await.unwrap();
+        let claim = Claim {
+            id: uuid::Uuid::new_v4(),
+            session_id: "s-claim".into(),
+            source_event_id: event.id,
+            text: format!("tests pass {CANARY}"),
+            subject: "test_result".into(),
+            claimed_at: old.clone(),
+        };
+        store.insert_claim(&claim).await.unwrap();
+        let backdated = sqlx::query(
+            "UPDATE dataset_lineage_tags SET recorded_at = ?1 \
+             WHERE record_table = 'claims' AND record_id = ?2",
+        )
+        .bind(&old)
+        .bind(claim.id.to_string())
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(backdated.rows_affected(), 1, "claim lineage tag backdated");
+
+        let report = store.sweep_expired_records(now, None, 1000).await.unwrap();
+        assert_eq!(report.deleted_records, 1, "{report:?}");
+        assert_eq!(report.purged_in_place, 0, "{report:?}");
+
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM claims WHERE id = ?1")
+            .bind(claim.id.to_string())
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0, "the expired unreferenced claim row is gone");
+        let event_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_events WHERE id = ?1")
+            .bind(event.id.to_string())
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(event_rows, 1, "the unexpired source event is untouched");
+
+        let entries = store.audit_events().await.unwrap();
+        let purges: Vec<_> = entries
+            .iter()
+            .filter(|e| e.event.action == AuditAction::RecordPurged)
+            .collect();
+        assert_eq!(purges.len(), 1, "{entries:?}");
+        assert_eq!(
+            purges[0].event.target,
+            AuditTarget::Claim {
+                target_id: claim.id.to_string()
+            }
+        );
+        assert_eq!(purges[0].event.attributes["disposition"], "deleted");
+
+        assert_eq!(
+            store.verify_audit_chain().await.unwrap(),
+            ChainVerification::Valid
+        );
+        let payloads: String =
+            sqlx::query_scalar("SELECT COALESCE(group_concat(payload, '|'), '') FROM audit_events")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert!(
+            !payloads.contains(CANARY),
+            "raw claim text in audit: {payloads}"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
     /// FORNX-467 follow-up: purge and audit are atomic -- if the audit append
     /// fails, the whole sweep batch rolls back and nothing is purged.
     #[tokio::test]
