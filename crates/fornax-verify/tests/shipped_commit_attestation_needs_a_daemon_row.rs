@@ -118,10 +118,11 @@ fn a_row_under_another_collector_name_or_an_agent_trust_class_verifies_nothing()
 }
 
 /// FORNX-504 item 1 tripwire: no collector may promote a `created` git outcome
-/// in a shipped build. The generic attested Review cap behind that list still
-/// uses the digit+letter shape rule rather than the hex-only rule, so adding a
-/// host git/CI collector is a change that must apply the hex-only rule first and
-/// then update this test on purpose.
+/// in a shipped build. The generic `created` arm behind that list already caps
+/// with the hex-only SHA rule, but it lacks the plain past-tense claim-wording
+/// gate (`refuses_attestation`) that the daemon's `commit_reachable` arm applies,
+/// so adding a host git/CI collector is a change that must add that gate to the
+/// generic arm first and then update this test on purpose.
 #[test]
 fn no_vcs_operation_collector_ships_attested() {
     assert!(fornax_verify::shipped_vcs_operation_attestors().is_empty());
