@@ -18,6 +18,7 @@ Jira epic FORNX-20.
 
 ### Changed
 
+- **The "max inflight connections" daemon WARN is rate-limited** (FORNX-262, PR #380). Under sustained saturation the daemon used to log one WARN per blocked accept. It now logs the first at once and then at most one per 5 s; the next WARN carries `suppressed_since_last_warn`, the number of saturations that were only counted in between. Nothing else changes: `/api/status` `ingest.inflight_saturations` still counts every saturation, and accept backpressure (the 256-connection inflight cap) is unchanged. The rate limiter is covered by unit tests with an injected clock; no live log-volume reduction has been measured.
 - **A `git_commit` claim reaches `Verified` only in a closed plain past-tense wording** (FORNX-501 review, FORNX-504). A review found the negation denylist under-matched (look-alike apostrophes such as U+00B4, unlisted cues). Attestation now also requires an ASCII claim, no `?` or `~`, only words from a small closed set, one 7-40 character hex SHA, and `committed` (or `created`/`made` plus `commit`) before the SHA. Anything else stays `Review`. Accepted false `Review`: contractions (`I've committed`), extra wording (`to main`, `with a small fix`), non-ASCII text. Never raises a verdict.
 
 ### Fixed
