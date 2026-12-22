@@ -8,8 +8,32 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
+
+/// Linux refuses `exec` of a file that any process still holds open for writing
+/// (`ETXTBSY`). The tests copy the `fornax` binary and run it at once; if another
+/// test thread forks between the copy's `open` and its `close`, the child holds
+/// the write descriptor until its own `exec`, so the first run can fail with
+/// "Text file busy" although nothing is wrong. The condition clears within
+/// milliseconds, so retry only that error, a bounded number of times.
+const ETXTBSY: i32 = 26;
+const BUSY_RETRIES: u32 = 8;
+
+fn retry_while_busy<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match attempt() {
+            Err(e) if e.raw_os_error() == Some(ETXTBSY) && tries < BUSY_RETRIES => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(25 * u64::from(tries)));
+            }
+            other => return other,
+        }
+    }
+}
 
 struct World {
     root: PathBuf,
@@ -55,7 +79,7 @@ impl World {
             Some(d) => c.env("CODEX_HOME", d),
             None => c.env_remove("CODEX_HOME"),
         };
-        c.output().unwrap()
+        retry_while_busy(|| c.output()).unwrap()
     }
 
     fn plist(&self) -> PathBuf {
@@ -337,4 +361,42 @@ fn a_foreign_plist_is_reported_as_untouched_not_as_a_kept_fornax_autostart() {
     assert!(out(&un).contains("leaving it alone"), "{}", out(&un));
     assert!(!out(&un).contains("left in place"), "{}", out(&un));
     assert!(!out(&un).contains("launchctl bootout"), "{}", out(&un));
+}
+
+#[test]
+fn retry_while_busy_retries_only_text_file_busy_and_is_bounded() {
+    use std::cell::Cell;
+    let busy = || io::Error::from_raw_os_error(ETXTBSY);
+
+    let calls = Cell::new(0);
+    let out = retry_while_busy(|| {
+        calls.set(calls.get() + 1);
+        if calls.get() < 3 {
+            Err(busy())
+        } else {
+            Ok(7)
+        }
+    });
+    assert_eq!(out.unwrap(), 7);
+    assert_eq!(calls.get(), 3, "two busy failures, then success");
+
+    let calls = Cell::new(0);
+    let out: io::Result<()> = retry_while_busy(|| {
+        calls.set(calls.get() + 1);
+        Err(io::Error::from_raw_os_error(2)) // ENOENT is a real failure
+    });
+    assert_eq!(out.unwrap_err().raw_os_error(), Some(2));
+    assert_eq!(calls.get(), 1, "a different error is never retried");
+
+    let calls = Cell::new(0);
+    let out: io::Result<()> = retry_while_busy(|| {
+        calls.set(calls.get() + 1);
+        Err(busy())
+    });
+    assert_eq!(out.unwrap_err().raw_os_error(), Some(ETXTBSY));
+    assert_eq!(
+        calls.get(),
+        BUSY_RETRIES + 1,
+        "gives up after the bound and reports the error"
+    );
 }
