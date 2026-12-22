@@ -306,7 +306,11 @@ Change:
   `IndependentExternal` *and* its sensor name is in `vcs_operation_attestors()`.
   That list is empty by design, as `test_run_attestors()` is, so in a shipped
   build these outcomes are `Review`. A real host-controlled collector adds its
-  name there with its own tests.
+  name there with its own tests. The `created` arm already caps a claim that
+  also names a SHA-shaped word with the hex-only rule, but it does not apply the
+  claim-wording gate (other-commit context, negation or deferral, closed plain
+  past-tense shape) that the `commit_reachable` arm applies; a collector added
+  there must first add that gate to the generic arm (FORNX-504).
 - No other outcome changes. A mismatching SHA, `nothing_to_commit` and a rejected
   push stay `Contradicted`; `up_to_date` stays `Review`; a branch mismatch stays
   `Unverified`. The gate only ever caps a positive outcome.
