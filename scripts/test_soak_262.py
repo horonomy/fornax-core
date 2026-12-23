@@ -333,6 +333,31 @@ class FinalPartialInterval(unittest.TestCase):
                 if r["tail_interval"]:
                     self.assertNotIn("rss_kb", r["tail_interval"])              # the tail is never a sample
 
+    def test_a_sample_just_before_the_next_tick_is_not_followed_by_a_near_empty_one(self):
+        # First tick observed at ~19.9-20.0 s (ticks 10 and 20 both passed or nearly): the next grid tick would give
+        # a window of 0.0-0.1 s. It is merged: no near-empty observation, real windows afterwards.
+        for stall in [(9.0, 10.9), (9.5, 10.4), (9.9, 9.95), (5.0, 14.95), (8.0, 11.9)]:
+            with self.subTest(stall=stall):
+                r = self.execute(40, 10, [3], events=35, stall=stall)
+                gaps = self._gaps(r["samples"])
+                self.assertTrue(all(g >= 5.0 for g in gaps), gaps)             # nothing closer than half an interval
+                self.assertGreaterEqual(r["samples"][0]["t_s"], 19.0)
+                for smp in r["samples"]:
+                    if smp["interval_delivered"]:
+                        self.assertGreater(smp["interval_eps"], 0)
+                reported = sum(smp["interval_accepted"] for smp in r["samples"])
+                reported += (r["tail_interval"] or {}).get("interval_accepted", 0)
+                self.assertEqual(reported, 35 * self.reconcile_args[0])        # tail conservation holds
+                merged = [n for n in r["notes"] if "merged into it" in n]
+                self.assertEqual(len(merged), 1, r["notes"])
+                self.assertFalse(any("were missed" in n for n in r["notes"]), r["notes"])  # no invented missed count
+
+    def test_on_time_grid_is_unchanged_by_the_close_pair_rule(self):
+        r = self.execute(40, 10, [1], events=10)
+        self.assertEqual(self._gaps(r["samples"]), [10.0, 10.0, 10.0])
+        self.assertEqual(r["samples"][0]["t_s"], 10.0)
+        self.assertFalse(any(("missed" in n) or ("merged" in n) for n in r["notes"]), r["notes"])
+
     def test_stall_before_the_end_does_not_dilute_or_inflate_the_tail(self):
         r = self.execute(40, 10, [3], events=35, stall=(8, 25))   # tick at ~33 s, run ends at 40 s
         tail = r["tail_interval"]

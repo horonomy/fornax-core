@@ -364,6 +364,7 @@ class Run:
         integrity_failures = 0
 
         skipped_ticks = 0
+        merged_ticks = 0
 
         def take_sample(now: float) -> None:
             nonlocal last_sample_at
@@ -399,16 +400,20 @@ class Run:
                 led, res = self.launch_chunk(chunk_idx)
             if now >= next_sample:
                 take_sample(now)
-                # If the loop stalled past one or more ticks, skip the missed ones: a catch-up burst of samples
-                # would be clustered, near-empty observations that inflate the sample count (--min-samples) and
-                # growth data. Re-anchor one full interval after this sample (so the next window is not an odd
-                # short one); no observation is invented for a missed tick. On time, the grid is unchanged.
-                missed = int((now - next_sample) // a.sample_interval_s)
-                if missed > 0:
+                # A late sample must not be followed by a near-empty one: that cluster would inflate the sample
+                # count (--min-samples) and growth data. If the next grid tick would give a window shorter than
+                # half an interval (this covers every missed tick and a sample taken just before the next one),
+                # re-anchor one full interval after this sample instead. On time, the grid is unchanged and no
+                # observation is invented. `missed` counts only ticks the loop really passed over; a tick merely
+                # too close to this sample is counted separately.
+                grid_next = next_sample + a.sample_interval_s
+                if grid_next - now < a.sample_interval_s / 2:
+                    missed = int((now - next_sample) // a.sample_interval_s)
                     skipped_ticks += missed
+                    merged_ticks += 1 if missed == 0 else 0
                     next_sample = now + a.sample_interval_s
                 else:
-                    next_sample += a.sample_interval_s
+                    next_sample = grid_next
             if now >= end and self.child is None:
                 break
             time.sleep(0.05)
@@ -426,6 +431,9 @@ class Run:
         if skipped_ticks:
             notes.append(f"{skipped_ticks} sample tick(s) were missed (the run loop stalled) and skipped; no "
                          "observation was invented for them")
+        if merged_ticks:
+            notes.append(f"{merged_ticks} sample tick(s) fell within half an interval of the previous sample and "
+                         "were merged into it; no observation was invented for them")
         if len(samples) < a.min_samples:
             notes.append(f"only {len(samples)} samples (< --min-samples {a.min_samples}): growth thresholds not evaluable")
         # Stop the daemon cleanly, then reconcile ledgers against the store read-only.
