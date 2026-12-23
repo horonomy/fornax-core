@@ -319,8 +319,10 @@ class Run:
             self.daemon = subprocess.Popen([str(self.a.daemon)], env=env, stdout=log, stderr=log,
                                            stdin=subprocess.DEVNULL)
         sock = self.home / "fornax.sock"
-        deadline = time.time() + 30
-        while time.time() < deadline:
+        # Deadlines and elapsed time use the monotonic clock: a wall-clock step (NTP, manual change, VM resume)
+        # must neither end a run early nor extend it. Wall time is used only for the UTC metadata.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
             if self.daemon.poll() is not None:
                 raise RunError(f"daemon exited early with code {self.daemon.returncode}")
             if sock.exists():
@@ -351,7 +353,7 @@ class Run:
         self.start_daemon()
         assert self.home is not None and self.daemon is not None
         pid = self.daemon.pid
-        t0 = time.time()
+        t0 = time.monotonic()
         end = t0 + a.duration_s
         samples: list[dict] = []
         ledgers: list[Path] = []
@@ -378,7 +380,7 @@ class Run:
             samples.append(s)
 
         while True:
-            now = time.time()
+            now = time.monotonic()
             if self.daemon.poll() is not None:
                 raise RunError(f"daemon died during the run (exit {self.daemon.returncode})")
             if self.child is not None and self.child.poll() is not None:
@@ -417,7 +419,7 @@ class Run:
             if now >= end and self.child is None:
                 break
             time.sleep(0.05)
-        actual = time.time() - t0
+        actual = time.monotonic() - t0
         # Chunks that finished after the last sample tick (the run ended or stopped early between ticks) were
         # accounted in the ledgers but never reached an interval row. Report them once as a separate final
         # partial interval, over the time it really covered: it is NOT a sample (no resource observation, so no

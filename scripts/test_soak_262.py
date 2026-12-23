@@ -189,13 +189,23 @@ class Report(unittest.TestCase):
 
 
 class _FakeClock:
-    def __init__(self, stall=None):
+    """Separate wall (`time`) and monotonic clocks. `now` is the monotonic clock; the wall clock is `now` plus an
+    offset that `wall_step=(elapsed_s, delta_s)` moves once, like an NTP/manual clock change. `stall` advances both
+    (the loop really did not run, like a suspended host)."""
+
+    def __init__(self, stall=None, wall_step=None):
         self.now = 1000.0
         self.t0 = self.now
-        self.stall = stall            # (elapsed_s, extra_s): the loop stalls once, like a suspended host
+        self.stall = stall            # (elapsed_s, extra_s)
         self.stalled = False
+        self.wall_step = wall_step    # (elapsed_s, delta_s): moves ONLY the wall clock
+        self.wall_offset = 5_000_000.0
+        self.stepped = False
 
     def time(self):
+        return self.now + self.wall_offset
+
+    def monotonic(self):
         return self.now
 
     def sleep(self, dt):
@@ -203,6 +213,9 @@ class _FakeClock:
         if self.stall and not self.stalled and self.now - self.t0 >= self.stall[0]:
             self.stalled = True
             self.now += self.stall[1]
+        if self.wall_step and not self.stepped and self.now - self.t0 >= self.wall_step[0]:
+            self.stepped = True
+            self.wall_offset += self.wall_step[1]
 
 
 class _FakeDaemon:
@@ -224,8 +237,9 @@ class _FakeChild:
 class FinalPartialInterval(unittest.TestCase):
     """Run.execute with a fake clock, fake children and a fake daemon: no process, no sleep, no real time."""
 
-    def execute(self, duration, interval, chunk_lengths, rcs=None, events=10, stall=None):
-        clock = _FakeClock(stall)
+    def execute(self, duration, interval, chunk_lengths, rcs=None, events=10, stall=None, wall_step=None):
+        clock = _FakeClock(stall, wall_step)
+        self.clock = clock
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
         a = s.build_parser().parse_args(["--daemon", "/x", "--load-harness", "/x", "--duration-s", str(duration),
@@ -375,6 +389,37 @@ class FinalPartialInterval(unittest.TestCase):
         self.assertIn("## Final partial interval", md)
         self.assertNotIn("## Final partial interval", s.render_markdown({**rep, "tail_interval": None}))
 
+    def test_forward_wall_step_does_not_end_the_run_early_or_dilute_eps(self):
+        # +120 s wall step after ~1 s of a 60 s run: a wall-clock deadline would end the run at ~1 s.
+        r = self.execute(60, 20, [5], wall_step=(1, 120))
+        self.assertAlmostEqual(self.clock.now - self.clock.t0, 60.0, delta=1.0)
+        self.assertAlmostEqual(r["actual_duration_s"], 60.0, delta=1.0)
+        self.assertEqual(len(r["samples"]), 3)
+        self.assertEqual([x["t_s"] for x in r["samples"]], [20.0, 40.0, 60.0])
+        self.assertEqual(self.reconcile_args[0], 12)        # ledgers for the whole 60 s, not ~1 s
+
+    def test_backward_wall_step_does_not_extend_the_run(self):
+        r = self.execute(60, 20, [5], wall_step=(10, -300))
+        self.assertAlmostEqual(self.clock.now - self.clock.t0, 60.0, delta=1.0)   # real elapsed, not 360 s
+        self.assertAlmostEqual(r["actual_duration_s"], 60.0, delta=1.0)
+        self.assertEqual([x["t_s"] for x in r["samples"]], [20.0, 40.0, 60.0])
+
+    def test_tail_denominator_ignores_wall_steps_in_both_directions(self):
+        for delta in (120, -300):
+            with self.subTest(delta=delta):
+                r = self.execute(12, 10, [4, 5, 3], wall_step=(11, delta))   # step lands before the final chunk
+                tail = r["tail_interval"]
+                self.assertAlmostEqual(tail["elapsed_s"], 2.0, delta=0.2)
+                self.assertGreater(tail["interval_eps"], 4.0)
+                self.assertAlmostEqual(r["actual_duration_s"], 12.0, delta=0.3)
+
+    def test_on_time_run_is_identical_with_and_without_a_wall_step_control(self):
+        base = self.execute(12, 10, [4, 5, 3])
+        stepped = self.execute(12, 10, [4, 5, 3], wall_step=(3, 500))
+        self.assertEqual(base["samples"], stepped["samples"])
+        self.assertEqual(base["tail_interval"], stepped["tail_interval"])
+        self.assertAlmostEqual(base["actual_duration_s"], stepped["actual_duration_s"], places=6)
+
 
 STUB_DAEMON = '''#!{py}
 import os, signal, socket, sqlite3, sys, time
@@ -405,6 +450,46 @@ def write_exe(path: Path, body: str) -> Path:
     path.write_text(body)
     path.chmod(0o755)
     return path
+
+
+class _FakeSock:
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def settimeout(self, t): pass
+    def connect(self, p): raise OSError("never ready")
+
+
+class DaemonReadyDeadline(unittest.TestCase):
+    """start_daemon's 30 s ready deadline with a fake daemon process, fake socket and fake clocks."""
+
+    def attempt(self, wall_step):
+        clock = _FakeClock(wall_step=wall_step)
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        a = s.build_parser().parse_args(["--daemon", "/x", "--load-harness", "/x", "--duration-s", "60",
+                                         "--out-dir", str(tmp)])
+        run = s.Run(a)
+        (tmp / "fornax.sock").write_text("")                  # exists, but connect always fails
+        with mock.patch.object(s, "time", clock), mock.patch.object(s.tempfile, "mkdtemp", lambda **k: str(tmp)), \
+                mock.patch.object(s, "free_port", lambda: 1), \
+                mock.patch.object(s.subprocess, "Popen", lambda *x, **k: _FakeDaemon()), \
+                mock.patch.object(s.socket, "socket", lambda *x, **k: _FakeSock()):
+            with self.assertRaises(s.RunError) as cm:
+                run.start_daemon()
+        return clock, str(cm.exception)
+
+    def test_deadline_is_30_monotonic_seconds_without_a_wall_step(self):
+        clock, msg = self.attempt(None)
+        self.assertIn("not ready within 30 s", msg)
+        self.assertAlmostEqual(clock.now - clock.t0, 30.0, delta=0.2)
+
+    def test_forward_wall_step_does_not_cut_the_ready_wait_short(self):
+        clock, msg = self.attempt((1, 120))
+        self.assertAlmostEqual(clock.now - clock.t0, 30.0, delta=0.2)      # a wall deadline would stop at ~1 s
+
+    def test_backward_wall_step_does_not_extend_the_ready_wait(self):
+        clock, msg = self.attempt((1, -300))
+        self.assertAlmostEqual(clock.now - clock.t0, 30.0, delta=0.2)
 
 
 class Orchestration(unittest.TestCase):
