@@ -66,16 +66,15 @@ class Thresholds(unittest.TestCase):
         self.assertEqual(s.exit_code_for(res), s.EXIT_BREACH)
 
     def test_sparse_metric_observations_are_not_evaluable(self):
-        # Five samples but only two usable RSS observations: below --min-samples, so NOT_EVALUATED (a breach).
-        sparse = samples([100, None, None, None, 100])
-        r = s.evaluate_thresholds(sparse, NO_LOSS, 7.0, {"max_rss_growth_pct": 5}, 5)
-        self.assertEqual(by_name(r)["rss_growth_pct"]["status"], "NOT_EVALUATED")
-        self.assertEqual(s.exit_code_for(r), s.EXIT_BREACH)
-        # Same with more samples but still fewer usable ones than the minimum.
-        r = s.evaluate_thresholds(samples([100] + [None] * 8 + [100]), NO_LOSS, 7.0, {"max_rss_growth_pct": 5}, 5)
-        self.assertEqual(by_name(r)["rss_growth_pct"]["status"], "NOT_EVALUATED")
-        r = s.evaluate_thresholds(samples([100, 100, None, 100, 100]), NO_LOSS, 7.0, {"max_rss_growth_pct": 5}, 5)
-        self.assertEqual(by_name(r)["rss_growth_pct"]["status"], "NOT_EVALUATED")
+        # Fewer usable RSS observations than --min-samples (5): NOT_EVALUATED, which is a breach.
+        cases = {"2 of 5": [100, None, None, None, 100],
+                 "2 of 10": [100] + [None] * 8 + [100],
+                 "4 of 5": [100, 100, None, 100, 100]}
+        for label, rss in cases.items():
+            with self.subTest(case=label):
+                r = s.evaluate_thresholds(samples(rss), NO_LOSS, 7.0, {"max_rss_growth_pct": 5}, 5)
+                self.assertEqual(by_name(r)["rss_growth_pct"]["status"], "NOT_EVALUATED")
+                self.assertEqual(s.exit_code_for(r), s.EXIT_BREACH)
 
     def test_enough_usable_observations_still_evaluate_and_metrics_are_independent(self):
         # Exactly --min-samples usable values (gaps elsewhere do not matter) evaluate normally.
