@@ -14,6 +14,6 @@
     {"class": "illustrative", "pattern": "^(export |setopt |cd |rm -rf |mkdir |ln |sleep |kill |wait |cat > |echo |env -i |codex exec |python3 - |sqlite3 |git init |fornax_ambient\\(\\)|PS1=|PROMPT=)"},
     {"class": "illustrative", "pattern": "^[A-Z_]+=\\S*"},
     {"class": "illustrative", "pattern": "^cd .* && git "},
-    {"class": "illustrative", "pattern": "^(case \\$rc in |\\[ -n \"\\$want\" \\]|env -u FORNAX_SOAK_DAEMON -u FORNAX_SOAK_LOAD_HARNESS python3 scripts/test_soak_262\\.py$)"}
+    {"class": "illustrative", "pattern": "^(soak_trust_check\\(\\) \\{|python3 -I - \"\\$rc\" \"\\$RUN\" \"\\$OUT\" <<|\\}$|trust_rc=0; soak_trust_check |env -u FORNAX_SOAK_DAEMON -u FORNAX_SOAK_LOAD_HARNESS python3 scripts/test_soak_262\\.py$)"}
   ]
 }
