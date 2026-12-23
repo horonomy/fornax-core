@@ -416,6 +416,47 @@ class Reconcile(unittest.TestCase):
             self.assertGreaterEqual(totals["p99_ms"], 900.0)
             self.assertEqual(loss["missing_in_store"], 0)
 
+    def test_run_level_percentiles_pool_only_events_with_a_measured_latency(self):
+        rows = [{"id": "w1", "outcome": "within_budget", "latency_ms": 1.0},
+                {"id": "w2", "outcome": "within_budget", "latency_ms": 3.0},
+                {"id": "w3", "outcome": "within_budget", "latency_ms": 5.0},
+                {"id": "l1", "outcome": "late", "latency_ms": 100.0},
+                {"id": "ln", "outcome": "late", "latency_ms": None},          # durable, latency unknown: excluded
+                {"id": "x1", "outcome": "lost"},                              # never durable: excluded
+                {"id": "x2", "outcome": "unresolved_miss"},                   # excluded
+                {"id": "e1", "outcome": "refused_at_connect"},                # not admitted: excluded
+                {"id": "e2", "outcome": "write_failed"},                      # not admitted: excluded
+                {"id": "e3", "outcome": "submit_error"}]                      # not admitted: excluded
+        with tempfile.TemporaryDirectory() as d:
+            totals, loss = s.reconcile(self._db(d, ["w1", "w2", "w3", "l1", "ln", "x2"]), [self._ledger(d, rows)])
+        # pooled over exactly [1.0, 3.0, 5.0, 100.0] (a stray 0.0 for the unknown-latency event would move p50 to 3.0)
+        self.assertEqual((totals["p50_ms"], totals["p99_ms"], totals["max_ms"]), (5.0, 100.0, 100.0))
+        # `submitted` in Totals counts every ledger id, submit errors included (unlike the per-chunk `accepted`)
+        self.assertEqual((totals["submitted"], totals["submit_errors"]), (10, 3))
+        # accepted AND in the store: w1, w2, w3, l1, ln and x2 (an unresolved_miss is an accepted outcome; existing
+        # arithmetic, unchanged here)
+        self.assertEqual(totals["committed"], 6)
+        self.assertEqual((loss["lost"], loss["missing_in_store"], loss["unresolved_misses"]), (1, 1, 1))
+        # an excluded outcome never leaks a latency into the pool, even if one is present on the row
+        with tempfile.TemporaryDirectory() as d:
+            noisy = [{"id": "a", "outcome": "within_budget", "latency_ms": 2.0},
+                     {"id": "b", "outcome": "lost", "latency_ms": 9999.0},
+                     {"id": "c", "outcome": "refused_at_connect", "latency_ms": 9999.0}]
+            t2, _ = s.reconcile(self._db(d, ["a"]), [self._ledger(d, noisy)])
+        self.assertEqual((t2["p99_ms"], t2["max_ms"]), (2.0, 2.0))
+
+    def test_report_text_states_the_run_level_population_and_what_accepted_means(self):
+        rep = {"verdict": "PASS", "label": "t", "git": {"rev": "abc", "dirty": False},
+               "binaries": {"daemon_sha256": "d", "load_harness_sha256": "h"}, "host": "x", "started_utc": "z",
+               "parameters": {"duration_s": 1}, "actual_duration_s": 1.0, "totals": {"submitted": 1},
+               "thresholds": [], "notes": [], "samples": [{"t_s": 1.0}]}
+        md = s.render_markdown(rep)
+        self.assertNotIn("pooled over every ledger event", md)
+        self.assertIn("pooled only over ledger events with a measured latency", md)
+        self.assertIn("lost, not-admitted, unresolved and late-without-latency events are excluded", md)
+        self.assertIn("events the socket accepted", md)
+        self.assertIn("`submitted` in Totals counts every ledger id including submit errors", md)
+
     def test_missing_event_is_loss_and_unadmitted_is_not(self):
         with tempfile.TemporaryDirectory() as d:
             rows = [{"id": "a", "outcome": "within_budget", "latency_ms": 1.0},

@@ -204,8 +204,11 @@ def render_markdown(rep: dict) -> str:
           "(each chunk's percentile is over its own within-budget events). They are NOT percentiles pooled over "
           "all events: chunks are weighted equally whatever their size. JSON keys `interval_p50_ms` / "
           "`interval_p99_ms` carry these values. n/a = no chunk in the interval had a within-budget latency; late "
-          "events are counted in `late` and are not in `delivered`. Run-level p50/p99 in Totals are pooled over "
-          "every ledger event."]
+          "events are counted in `late` and are not in `delivered`. `accepted` is the harness's per-chunk "
+          "`submitted`: events the socket accepted (refused or write-failed events are not in it), whereas "
+          "`submitted` in Totals counts every ledger id including submit errors. Run-level p50/p99/max in "
+          "Totals are pooled only over ledger events with a measured latency (within_budget, or late with a "
+          "non-null latency); lost, not-admitted, unresolved and late-without-latency events are excluded."]
     tail = rep.get("tail_interval")
     if tail:
         L += ["", "## Final partial interval", "",
