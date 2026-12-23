@@ -209,6 +209,44 @@ class Orchestration(unittest.TestCase):
         self.assertEqual(self.leftover_homes(), before)
 
 
+class StopDaemonTruth(unittest.TestCase):
+    """_stop_daemon reports a clean stop only for exit 0 in time. Mock daemon only: no process is started."""
+
+    class FakeDaemon:
+        def __init__(self, rc=None, timeout=False):
+            self.rc, self.timeout, self.terminated, self.wait_timeout = rc, timeout, False, None
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            self.wait_timeout = timeout
+            if self.timeout:
+                raise subprocess.TimeoutExpired("fornax-daemon", timeout)
+            return self.rc
+
+    def stop(self, daemon):
+        run = s.Run.__new__(s.Run)
+        run.daemon = daemon
+        return run._stop_daemon()
+
+    def test_exit_zero_is_clean(self):
+        d = self.FakeDaemon(rc=0)
+        self.assertEqual(self.stop(d), (True, "exit 0"))
+        self.assertTrue(d.terminated)
+        self.assertEqual(d.wait_timeout, 30)
+
+    def test_nonzero_exit_is_not_clean(self):
+        self.assertEqual(self.stop(self.FakeDaemon(rc=1)), (False, "exit 1"))
+
+    def test_death_by_signal_is_not_clean(self):
+        self.assertEqual(self.stop(self.FakeDaemon(rc=-15)), (False, "killed by signal 15"))
+        self.assertEqual(self.stop(self.FakeDaemon(rc=-9)), (False, "killed by signal 9"))
+
+    def test_no_exit_in_time_is_not_clean(self):
+        self.assertEqual(self.stop(self.FakeDaemon(timeout=True)), (False, "no exit within 30 s"))
+
+
 class Reconcile(unittest.TestCase):
     def _db(self, d, ids):
         import sqlite3 as sq

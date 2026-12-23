@@ -384,20 +384,26 @@ class Run:
         if len(samples) < a.min_samples:
             notes.append(f"only {len(samples)} samples (< --min-samples {a.min_samples}): growth thresholds not evaluable")
         # Stop the daemon cleanly, then reconcile ledgers against the store read-only.
-        clean = self._stop_daemon()
-        notes.append(f"daemon stopped cleanly on SIGTERM: {clean}")
+        clean, stop_detail = self._stop_daemon()
+        notes.append(f"daemon stopped cleanly on SIGTERM: {clean} ({stop_detail})")
         totals, loss = reconcile(self.home / "fornax.db", ledgers, integrity_failures)
         totals["throughput_eps"] = round(totals["committed"] / actual, 2) if actual else None
         return {"samples": samples, "totals": totals, "loss": loss, "actual_duration_s": actual, "notes": notes}
 
-    def _stop_daemon(self) -> bool:
+    def _stop_daemon(self) -> tuple[bool, str]:
+        """SIGTERM the daemon. Clean only if it exits with status 0 within 30 s: the daemon handles SIGTERM
+        gracefully, so a nonzero exit, a death by signal (negative status) or no exit in time is not a clean stop."""
         assert self.daemon is not None
         self.daemon.terminate()
         try:
-            self.daemon.wait(timeout=30)
-            return True
+            rc = self.daemon.wait(timeout=30)
         except subprocess.TimeoutExpired:
-            return False
+            return False, "no exit within 30 s"
+        if rc == 0:
+            return True, "exit 0"
+        if rc is not None and rc < 0:
+            return False, f"killed by signal {-rc}"
+        return False, f"exit {rc}"
 
 
 def _chunk_summary(res: Path) -> dict:
