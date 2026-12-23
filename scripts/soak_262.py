@@ -192,7 +192,7 @@ def render_markdown(rep: dict) -> str:
         L.append(f"| {r['name']} | {r['status']} | {r['observed']} | {r['limit']} |")
     L += ["", "## Per-interval samples", "",
           "| t (s) | rss_kb | fds | threads | wal_B | db_B | accepted | delivered (within budget) | late | eps "
-          "| p50 ms | p99 ms |",
+          "| median of chunk p50 (ms) | max of chunk p99 (ms) |",
           "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for s in rep["samples"]:
         cells = [str(s.get(k)) for k in ("t_s", "rss_kb", "fds", "threads", "wal_bytes", "db_bytes",
@@ -200,14 +200,19 @@ def render_markdown(rep: dict) -> str:
                                          "interval_eps")]
         cells += ["n/a" if s.get(k) is None else str(s[k]) for k in ("interval_p50_ms", "interval_p99_ms")]
         L.append("| " + " | ".join(cells) + " |")
-    L += ["", "p50/p99 are n/a for an interval with no within-budget latency; late events are counted in `late` "
-          "and are not in `delivered`."]
+    L += ["", "The two latency columns are the median of the per-chunk p50 and the maximum of the per-chunk p99 "
+          "(each chunk's percentile is over its own within-budget events). They are NOT percentiles pooled over "
+          "all events: chunks are weighted equally whatever their size. JSON keys `interval_p50_ms` / "
+          "`interval_p99_ms` carry these values. n/a = no chunk in the interval had a within-budget latency; late "
+          "events are counted in `late` and are not in `delivered`. Run-level p50/p99 in Totals are pooled over "
+          "every ledger event."]
     tail = rep.get("tail_interval")
     if tail:
         L += ["", "## Final partial interval", "",
               "Chunks that finished after the last sample tick. Not a sample: no resource observation, not used "
               "for growth; eps is over the elapsed time shown.", "",
-              "| t (s) | elapsed (s) | accepted | delivered (within budget) | late | eps | p50 ms | p99 ms |",
+              "| t (s) | elapsed (s) | accepted | delivered (within budget) | late | eps "
+              "| median of chunk p50 (ms) | max of chunk p99 (ms) |",
               "|---|---|---|---|---|---|---|---|",
               "| " + " | ".join("n/a" if tail.get(k) is None else str(tail[k]) for k in (
                   "t_s", "elapsed_s", "interval_accepted", "interval_delivered", "interval_late_committed",
@@ -440,8 +445,11 @@ def _chunk_summary(res: Path) -> dict:
 
 
 def interval_stats(chunks: list[dict], interval_s: float) -> dict:
-    """Per-sample interval figures from chunk summaries. Chunks without a measured latency add to the counts but
-    never to p50/p99 (None when no chunk in the interval measured one): no 0.0 placeholder drags the median."""
+    """Per-sample interval figures from chunk summaries. `interval_p50_ms` is the MEDIAN of the per-chunk p50 and
+    `interval_p99_ms` the MAX of the per-chunk p99: not percentiles pooled over all events, so chunks of unequal
+    size weigh the same (the JSON keys keep their names for compatibility; the report labels say what they are).
+    Chunks without a measured latency add to the counts but never to these (None when no chunk in the interval
+    measured one): no 0.0 placeholder drags the median."""
     delivered = sum(c["committed"] for c in chunks)
     p50s = [c["p50_ms"] for c in chunks if c["p50_ms"] is not None]
     p99s = [c["p99_ms"] for c in chunks if c["p99_ms"] is not None]

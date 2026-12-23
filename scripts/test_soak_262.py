@@ -138,6 +138,31 @@ class Report(unittest.TestCase):
         self.assertEqual((only_late["interval_delivered"], only_late["interval_late_committed"]), (0, 10))
         self.assertEqual(s.interval_stats([], 5.0)["interval_p50_ms"], None)
 
+    def test_interval_latency_is_median_of_chunk_p50_and_max_of_chunk_p99_not_pooled(self):
+        # One 101 ms event in a tiny chunk and 1000 events of 1 ms in a big chunk: the pooled percentiles are 1/1,
+        # the documented per-chunk aggregation gives 51/101. The report must say which one it is.
+        small = self._chunk(submitted=1, committed=1, p50_ms=101.0, p99_ms=101.0)
+        big = self._chunk(submitted=1000, committed=1000, p50_ms=1.0, p99_ms=1.0)
+        for name, chunks in {"small,big": [small, big], "big,small": [big, small]}.items():
+            with self.subTest(order=name):
+                r = s.interval_stats(chunks, 5.0)
+                self.assertEqual((r["interval_p50_ms"], r["interval_p99_ms"]), (51.0, 101.0))
+        pooled = sorted([101.0] + [1.0] * 1000)
+        self.assertEqual((pooled[round(0.5 * 1000)], pooled[round(0.99 * 1000)]), (1.0, 1.0))  # why the label matters
+        r = s.interval_stats([small, big], 5.0)
+        self.assertIn("interval_p50_ms", r)    # JSON keys unchanged
+        self.assertIn("interval_p99_ms", r)
+        rep = {"verdict": "PASS", "label": "t", "git": {"rev": "abc", "dirty": False},
+               "binaries": {"daemon_sha256": "d", "load_harness_sha256": "h"}, "host": "x", "started_utc": "z",
+               "parameters": {"duration_s": 1}, "actual_duration_s": 1.0, "totals": {"submitted": 1},
+               "thresholds": [], "notes": [], "samples": [{"t_s": 1.0, **r}],
+               "tail_interval": {"t_s": 2.0, "elapsed_s": 1.0, **r}}
+        md = s.render_markdown(rep)
+        self.assertEqual(md.count("median of chunk p50 (ms) | max of chunk p99 (ms)"), 2)   # regular + tail table
+        self.assertNotIn("| p50 ms | p99 ms |", md)
+        self.assertIn("NOT percentiles pooled over all events", md)
+        self.assertIn("| 51.0 | 101.0 |", md)
+
     def test_markdown_labels_and_missing_latency(self):
         rep = {"verdict": "PASS", "label": "t", "git": {"rev": "abc", "dirty": False},
                "binaries": {"daemon_sha256": "d", "load_harness_sha256": "h"}, "host": "x", "started_utc": "z",
