@@ -134,7 +134,7 @@ def growth(samples: list[dict], key: str) -> dict | None:
 
 
 def evaluate_thresholds(samples: list[dict], loss: dict, p99_ms: float | None,
-                        thr: dict, min_samples: int, late_unmeasured: int = 0) -> list[dict]:
+                        thr: dict, min_samples: int, *, late_unmeasured: int = 0) -> list[dict]:
     """Each result: name, status in PASS/FAIL/NOT_EVALUATED/not_set, observed, limit.
 
     `late_unmeasured` counts durable events that missed the budget but carry no latency (found only at
@@ -476,7 +476,7 @@ def main(argv: list[str] | None = None) -> int:
         run.cleanup()
     thr = {k: getattr(a, k) for k in ("max_rss_growth_pct", "max_fd_growth", "max_thread_growth", "max_p99_ms")}
     results = evaluate_thresholds(result["samples"], result["loss"], result["totals"]["p99_ms"], thr, a.min_samples,
-                                  result["totals"].get("late_unmeasured", 0))
+                                  late_unmeasured=result["totals"].get("late_unmeasured", 0))
     code = exit_code_for(results)
     params = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()
               if k not in ("out_dir", "daemon", "load_harness", "label", "git_rev")}

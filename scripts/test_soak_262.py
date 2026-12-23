@@ -239,7 +239,7 @@ class Reconcile(unittest.TestCase):
             totals, loss = s.reconcile(self._db(d, [r["id"] for r in rows]), [self._ledger(d, rows)])
         thr = {**THR_NONE, "max_p99_ms": limit}
         res = s.evaluate_thresholds(samples([1000] * 10), loss, totals["p99_ms"], thr, 5,
-                                    totals["late_unmeasured"])
+                                    late_unmeasured=totals["late_unmeasured"])
         return totals, loss, by_name(res), s.exit_code_for(res)
 
     def test_late_event_without_latency_is_not_a_p99_pass_in_either_order(self):
@@ -268,9 +268,23 @@ class Reconcile(unittest.TestCase):
             for unmeasured in (0, 1):
                 with self.subTest(case=name, late_unmeasured=unmeasured):
                     r = by_name(s.evaluate_thresholds(samples([1000] * 10), no_loss, p99,
-                                                      {**THR_NONE, "max_p99_ms": lim}, 5, unmeasured))
+                                                      {**THR_NONE, "max_p99_ms": lim}, 5,
+                                                      late_unmeasured=unmeasured))
                     self.assertEqual(r["p99_ms"]["status"], "FAIL")
                     self.assertEqual(s.exit_code_for(list(r.values())), s.EXIT_BREACH)
+
+    def test_late_unmeasured_is_keyword_only(self):
+        # Five-argument callers are unchanged; the count is passed by name; an extra positional value (whatever
+        # its type, e.g. an int count or a totals dict) is refused instead of being silently reinterpreted.
+        no_loss = {"lost": 0, "missing_in_store": 0, "unresolved_misses": 0}
+        thr = {**THR_NONE, "max_p99_ms": 10}
+        five = s.evaluate_thresholds(samples([1000] * 10), no_loss, 1.0, thr, 5)
+        self.assertEqual(by_name(five)["p99_ms"]["status"], "PASS")
+        named = s.evaluate_thresholds(samples([1000] * 10), no_loss, 1.0, thr, 5, late_unmeasured=2)
+        self.assertEqual(by_name(named)["p99_ms"]["status"], "NOT_EVALUATED")
+        for ambiguous in (2, {"committed": 5}):
+            with self.subTest(sixth=ambiguous), self.assertRaises(TypeError):
+                s.evaluate_thresholds(samples([1000] * 10), no_loss, 1.0, thr, 5, ambiguous)
 
     def test_known_breach_stays_a_fail_and_other_controls(self):
         ok = {"id": "a", "outcome": "within_budget", "latency_ms": 20.0}
