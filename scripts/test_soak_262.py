@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import soak_262 as s
@@ -101,6 +102,48 @@ class Args(unittest.TestCase):
     def test_main_usage_exit_code(self):
         self.assertEqual(s.main(["--daemon", "/nope", "--load-harness", "/nope", "--duration-s", "5",
                                  "--out-dir", "/tmp/x"]), s.EXIT_USAGE)
+
+
+class FiniteArgs(unittest.TestCase):
+    """inf/nan on the five float options are usage errors raised before any Run exists (offline, no process)."""
+
+    def parse(self, *extra, dur="10"):
+        a = s.build_parser().parse_args(["--daemon", sys.executable, "--load-harness", sys.executable,
+                                         "--duration-s", dur, "--out-dir", "/tmp/x", *extra])
+        s.validate_args(a)
+        return a
+
+    def test_non_finite_values_are_usage_errors(self):
+        cases = [("--duration-s", "inf"), ("--duration-s", "nan"), ("--sample-interval-s", "inf"),
+                 ("--sample-interval-s", "nan"), ("--rate-eps", "inf"), ("--rate-eps", "nan"),
+                 ("--max-rss-growth-pct", "inf"), ("--max-rss-growth-pct", "nan"),
+                 ("--max-p99-ms", "inf"), ("--max-p99-ms", "nan")]
+        for opt, val in cases:
+            with self.subTest(opt=opt, val=val), self.assertRaises(s.UsageError) as ctx:
+                if opt == "--duration-s":
+                    self.parse(dur=val)
+                else:
+                    self.parse(opt, val)
+            self.assertIn("finite", str(ctx.exception))
+
+    def test_infinite_duration_with_infinite_interval_is_still_rejected(self):
+        with self.assertRaises(s.UsageError):
+            self.parse("--sample-interval-s", "inf", dur="inf")
+
+    def test_finite_values_and_unset_thresholds_are_accepted(self):
+        a = self.parse("--rate-eps", "0", "--sample-interval-s", "2.5", "--max-rss-growth-pct", "5",
+                       "--max-p99-ms", "10.5")
+        self.assertEqual((a.rate_eps, a.sample_interval_s, a.max_rss_growth_pct, a.max_p99_ms),
+                         (0.0, 2.5, 5.0, 10.5))
+        self.assertIsNone(self.parse().max_p99_ms)
+
+    def test_main_returns_usage_exit_before_a_run_is_created(self):
+        for argv in (["--duration-s", "inf"], ["--duration-s", "10", "--rate-eps", "nan"],
+                     ["--duration-s", "10", "--max-p99-ms", "inf"]):
+            with self.subTest(argv=argv), mock.patch.object(s, "Run", side_effect=AssertionError("Run created")):
+                code = s.main(["--daemon", sys.executable, "--load-harness", sys.executable,
+                               "--out-dir", "/tmp/x", *argv])
+                self.assertEqual(code, s.EXIT_USAGE)
 
 
 class Report(unittest.TestCase):

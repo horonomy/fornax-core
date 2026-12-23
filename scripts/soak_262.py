@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import shutil
@@ -83,10 +84,19 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+FLOAT_OPTIONS = ("duration_s", "sample_interval_s", "rate_eps", "max_rss_growth_pct", "max_p99_ms")
+
+
 def validate_args(a: argparse.Namespace) -> None:
     for name, path in (("--daemon", a.daemon), ("--load-harness", a.load_harness)):
         if not (path.is_file() and os.access(path, os.X_OK)):
             raise UsageError(f"{name} {path} is not an executable file")
+    # inf and nan pass every ordering check below (inf > 0, nan < 0 is False), so reject them first:
+    # an infinite duration is an unbounded run and nan/inf thresholds produce non-standard report JSON.
+    for name in FLOAT_OPTIONS:
+        v = getattr(a, name)
+        if v is not None and not math.isfinite(v):
+            raise UsageError(f"--{name.replace('_', '-')} must be a finite number")
     if not a.duration_s > 0:
         raise UsageError("--duration-s must be > 0")
     if not a.sample_interval_s > 0:
