@@ -250,7 +250,9 @@ class Reconcile(unittest.TestCase):
                            "ok,absent": [ok, late_absent], "absent,ok": [late_absent, ok]}.items():
             with self.subTest(rows=name):
                 totals, loss, res, code = self._evaluate(rows, 10)
-                self.assertEqual((totals["late_unmeasured"], totals["p99_ms"]), (1, 1.0))  # nothing invented
+                self.assertEqual((totals["late_unmeasured"], totals["p99_ms"]), (1, 1.0))
+                # nothing invented: only the one measured latency feeds the statistics
+                self.assertEqual((totals["p50_ms"], totals["max_ms"]), (1.0, 1.0))
                 self.assertEqual(res["p99_ms"]["status"], "NOT_EVALUATED")
                 self.assertEqual(code, s.EXIT_BREACH)
                 # durable events are not loss
