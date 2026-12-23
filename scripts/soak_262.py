@@ -202,6 +202,16 @@ def render_markdown(rep: dict) -> str:
         L.append("| " + " | ".join(cells) + " |")
     L += ["", "p50/p99 are n/a for an interval with no within-budget latency; late events are counted in `late` "
           "and are not in `delivered`."]
+    tail = rep.get("tail_interval")
+    if tail:
+        L += ["", "## Final partial interval", "",
+              "Chunks that finished after the last sample tick. Not a sample: no resource observation, not used "
+              "for growth; eps is over the elapsed time shown.", "",
+              "| t (s) | elapsed (s) | accepted | delivered (within budget) | late | eps | p50 ms | p99 ms |",
+              "|---|---|---|---|---|---|---|---|",
+              "| " + " | ".join("n/a" if tail.get(k) is None else str(tail[k]) for k in (
+                  "t_s", "elapsed_s", "interval_accepted", "interval_delivered", "interval_late_committed",
+                  "interval_eps", "interval_p50_ms", "interval_p99_ms")) + " |"]
     if rep.get("notes"):
         L += ["", "## Notes", ""] + [f"- {n}" for n in rep["notes"]]
     return "\n".join(L) + "\n"
@@ -340,11 +350,14 @@ class Run:
         chunk_idx, led, res, chunk_started = 0, None, None, 0.0
         interval_chunks: list[dict] = []
         next_sample = t0 + a.sample_interval_s
+        last_sample_at = t0
         next_chunk_at = t0
         notes: list[str] = []
         integrity_failures = 0
 
         def take_sample(now: float) -> None:
+            nonlocal last_sample_at
+            last_sample_at = now
             s = {"t_s": round(now - t0, 1), **sample_pid(pid),
                  "wal_bytes": file_size(self.home / "fornax.db-wal"),
                  "db_bytes": file_size(self.home / "fornax.db")}
@@ -380,6 +393,16 @@ class Run:
                 break
             time.sleep(0.05)
         actual = time.time() - t0
+        # Chunks that finished after the last sample tick (the run ended or stopped early between ticks) were
+        # accounted in the ledgers but never reached an interval row. Report them once as a separate final
+        # partial interval, over the time it really covered: it is NOT a sample (no resource observation, so no
+        # growth data point) and its eps is not diluted by the full sample interval.
+        tail_interval = None
+        if interval_chunks:
+            elapsed = max(0.0, t0 + actual - last_sample_at)
+            tail_interval = {"t_s": round(actual, 1), "elapsed_s": round(elapsed, 2),
+                             **interval_stats(interval_chunks, elapsed)}
+            interval_chunks.clear()
         if len(samples) < a.min_samples:
             notes.append(f"only {len(samples)} samples (< --min-samples {a.min_samples}): growth thresholds not evaluable")
         # Stop the daemon cleanly, then reconcile ledgers against the store read-only.
@@ -387,7 +410,8 @@ class Run:
         notes.append(f"daemon stopped cleanly on SIGTERM: {clean}")
         totals, loss = reconcile(self.home / "fornax.db", ledgers, integrity_failures)
         totals["throughput_eps"] = round(totals["committed"] / actual, 2) if actual else None
-        return {"samples": samples, "totals": totals, "loss": loss, "actual_duration_s": actual, "notes": notes}
+        return {"samples": samples, "tail_interval": tail_interval, "totals": totals, "loss": loss,
+                "actual_duration_s": actual, "notes": notes}
 
     def _stop_daemon(self) -> bool:
         assert self.daemon is not None
@@ -423,7 +447,7 @@ def interval_stats(chunks: list[dict], interval_s: float) -> dict:
     p99s = [c["p99_ms"] for c in chunks if c["p99_ms"] is not None]
     return {"interval_accepted": sum(c["submitted"] for c in chunks), "interval_delivered": delivered,
             "interval_late_committed": sum(c.get("late", 0) for c in chunks),
-            "interval_eps": round(delivered / interval_s, 2),
+            "interval_eps": round(delivered / interval_s, 2) if interval_s > 0 else None,
             "interval_p50_ms": statistics.median(p50s) if p50s else None,
             "interval_p99_ms": max(p99s) if p99s else None}
 

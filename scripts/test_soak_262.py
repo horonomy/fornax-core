@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import soak_262 as s
@@ -160,6 +161,116 @@ class Report(unittest.TestCase):
         self.assertIn("not the required soak", md)
         self.assertIn("| zero_loss | PASS | 0 | 0 |", md)
         self.assertIn("`abc`", md)
+
+
+class _FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def time(self):
+        return self.now
+
+    def sleep(self, dt):
+        self.now += dt
+
+
+class _FakeDaemon:
+    returncode = None
+    pid = 4242
+
+    def poll(self):
+        return None
+
+
+class _FakeChild:
+    def __init__(self, clock, finish_at, rc):
+        self.clock, self.finish_at, self.returncode = clock, finish_at, rc
+
+    def poll(self):
+        return self.returncode if self.clock.now >= self.finish_at else None
+
+
+class FinalPartialInterval(unittest.TestCase):
+    """Run.execute with a fake clock, fake children and a fake daemon: no process, no sleep, no real time."""
+
+    def execute(self, duration, interval, chunk_lengths, rcs=None):
+        clock = _FakeClock()
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        a = s.build_parser().parse_args(["--daemon", "/x", "--load-harness", "/x", "--duration-s", str(duration),
+                                         "--sample-interval-s", str(interval), "--out-dir", str(tmp)])
+        run = s.Run(a)
+        lengths, codes = list(chunk_lengths), list(rcs or [0] * len(chunk_lengths))
+        self.reconcile_args = None
+
+        def launch_chunk(i):
+            led, res = tmp / f"l{i}.jsonl", tmp / f"r{i}.json"
+            led.write_text("")
+            res.write_text(json.dumps({"submitted": 10, "committed": 10, "late_committed": 0,
+                                       "p50_ms": 8.0, "p99_ms": 9.0}))
+            run.child = _FakeChild(clock, clock.now + lengths[(i - 1) % len(lengths)],
+                                   codes[(i - 1) % len(codes)] if rcs else 0)
+            return led, res
+
+        def start_daemon():
+            run.home, run.daemon = tmp, _FakeDaemon()
+
+        def fake_reconcile(db, ledgers, integrity_failures=0):
+            self.reconcile_args = (len(ledgers), integrity_failures)
+            return {"committed": 10 * len(ledgers), "p99_ms": 9.0}, {}
+
+        with mock.patch.object(s, "time", clock), mock.patch.object(run, "start_daemon", start_daemon), \
+                mock.patch.object(run, "launch_chunk", launch_chunk), \
+                mock.patch.object(run, "_stop_daemon", lambda: (True, "exit 0")), \
+                mock.patch.object(s, "sample_pid", lambda pid: {"rss_kb": 1000, "fds": 10, "threads": 8}), \
+                mock.patch.object(s, "file_size", lambda p: 0), mock.patch.object(s, "reconcile", fake_reconcile):
+            return run.execute()
+
+    def test_last_chunk_after_the_final_tick_is_reported_once_with_its_own_elapsed_time(self):
+        r = self.execute(12, 10, [4, 5, 3])      # sample at 10 s; the third chunk ends at ~12 s
+        self.assertEqual(len(r["samples"]), 1)    # no extra (fake) growth observation
+        self.assertEqual(r["samples"][0]["interval_delivered"], 20)
+        tail = r["tail_interval"]
+        self.assertEqual((tail["interval_accepted"], tail["interval_delivered"]), (10, 10))
+        self.assertNotIn("rss_kb", tail)          # not a resource sample
+        self.assertAlmostEqual(tail["elapsed_s"], 2.0, delta=0.2)
+        self.assertGreater(tail["interval_eps"], 4.0)   # 10 events over ~2 s, not diluted by the 10 s interval
+        self.assertEqual(r["samples"][0]["interval_delivered"] + tail["interval_delivered"], 30)
+
+    def test_every_chunk_is_reported_exactly_once_across_layouts(self):
+        for duration, interval, lengths in [(12, 10, [4, 5, 3]), (10, 5, [10]), (7, 3, [2, 2, 2, 2]),
+                                            (5, 20, [1, 1, 1]), (6, 2, [3, 3])]:
+            with self.subTest(duration=duration, interval=interval, lengths=lengths):
+                r = self.execute(duration, interval, lengths)
+                reported = sum(x["interval_accepted"] for x in r["samples"])
+                reported += (r["tail_interval"] or {}).get("interval_accepted", 0)
+                self.assertEqual(reported, 10 * self.reconcile_args[0])   # == chunks in the ledgers
+
+    def test_no_tail_when_the_last_chunk_was_consumed_by_a_tick(self):
+        r = self.execute(10, 5, [10])
+        self.assertIsNone(r["tail_interval"])
+        self.assertEqual(sum(x["interval_delivered"] for x in r["samples"]), 10)
+
+    def test_early_integrity_exit_reports_the_chunks_since_the_last_tick(self):
+        r = self.execute(100, 10, [4, 2], rcs=[0, 3])       # chunk 2 exits 3 at ~6 s, before any tick
+        self.assertEqual(r["samples"], [])
+        self.assertEqual(self.reconcile_args, (2, 1))        # both ledgers, one integrity failure
+        tail = r["tail_interval"]
+        self.assertEqual(tail["interval_delivered"], 20)
+        self.assertAlmostEqual(tail["elapsed_s"], 6.0, delta=0.3)
+        self.assertAlmostEqual(tail["interval_eps"], 20 / tail["elapsed_s"], delta=0.1)
+        self.assertTrue(any("integrity failure" in n for n in r["notes"]))
+
+    def test_markdown_renders_the_final_partial_interval(self):
+        r = self.execute(12, 10, [4, 5, 3])
+        rep = {"verdict": "PASS", "label": "t", "git": {"rev": "abc", "dirty": False},
+               "binaries": {"daemon_sha256": "d", "load_harness_sha256": "h"}, "host": "x", "started_utc": "z",
+               "parameters": {"duration_s": 12}, "actual_duration_s": r["actual_duration_s"],
+               "totals": {"submitted": 30}, "thresholds": [], "samples": r["samples"], "notes": r["notes"],
+               "tail_interval": r["tail_interval"]}
+        md = s.render_markdown(rep)
+        self.assertIn("## Final partial interval", md)
+        self.assertNotIn("## Final partial interval", s.render_markdown({**rep, "tail_interval": None}))
 
 
 STUB_DAEMON = '''#!{py}
