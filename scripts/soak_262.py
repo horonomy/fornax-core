@@ -145,7 +145,10 @@ def evaluate_thresholds(samples: list[dict], loss: dict, p99_ms: float | None,
         if limit is None:
             out.append({"name": name, "status": "not_set", "observed": None, "limit": None})
             return
-        g = growth(samples, key) if len(samples) >= min_samples else None
+        # The minimum counts usable observations of THIS metric: sample_pid can return None for one metric while
+        # the others succeed, and growth() drops those, so len(samples) alone overstates the evidence.
+        usable = sum(1 for smp in samples if smp.get(key) is not None)
+        g = growth(samples, key) if usable >= min_samples else None
         if g is None or g[field] is None:
             out.append({"name": name, "status": "NOT_EVALUATED", "observed": None, "limit": limit})
             return
