@@ -13,6 +13,7 @@
     {"class": "needs-source-build", "pattern": "^fornax (status +#|export-spool|adapter )"},
     {"class": "illustrative", "pattern": "^(export |setopt |cd |rm -rf |mkdir |ln |sleep |kill |wait |cat > |echo |env -i |codex exec |python3 - |sqlite3 |git init |fornax_ambient\\(\\)|PS1=|PROMPT=)"},
     {"class": "illustrative", "pattern": "^[A-Z_]+=\\S*"},
-    {"class": "illustrative", "pattern": "^cd .* && git "}
+    {"class": "illustrative", "pattern": "^cd .* && git "},
+    {"class": "illustrative", "pattern": "^(case \\$rc in |\\[ -n \"\\$want\" \\])"}
   ]
 }
