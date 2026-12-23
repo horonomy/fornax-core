@@ -189,14 +189,20 @@ class Report(unittest.TestCase):
 
 
 class _FakeClock:
-    def __init__(self):
+    def __init__(self, stall=None):
         self.now = 1000.0
+        self.t0 = self.now
+        self.stall = stall            # (elapsed_s, extra_s): the loop stalls once, like a suspended host
+        self.stalled = False
 
     def time(self):
         return self.now
 
     def sleep(self, dt):
         self.now += dt
+        if self.stall and not self.stalled and self.now - self.t0 >= self.stall[0]:
+            self.stalled = True
+            self.now += self.stall[1]
 
 
 class _FakeDaemon:
@@ -218,8 +224,8 @@ class _FakeChild:
 class FinalPartialInterval(unittest.TestCase):
     """Run.execute with a fake clock, fake children and a fake daemon: no process, no sleep, no real time."""
 
-    def execute(self, duration, interval, chunk_lengths, rcs=None):
-        clock = _FakeClock()
+    def execute(self, duration, interval, chunk_lengths, rcs=None, events=10, stall=None):
+        clock = _FakeClock(stall)
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
         a = s.build_parser().parse_args(["--daemon", "/x", "--load-harness", "/x", "--duration-s", str(duration),
@@ -231,7 +237,7 @@ class FinalPartialInterval(unittest.TestCase):
         def launch_chunk(i):
             led, res = tmp / f"l{i}.jsonl", tmp / f"r{i}.json"
             led.write_text("")
-            res.write_text(json.dumps({"submitted": 10, "committed": 10, "late_committed": 0,
+            res.write_text(json.dumps({"submitted": events, "committed": events, "late_committed": 0,
                                        "p50_ms": 8.0, "p99_ms": 9.0}))
             run.child = _FakeChild(clock, clock.now + lengths[(i - 1) % len(lengths)],
                                    codes[(i - 1) % len(codes)] if rcs else 0)
@@ -285,6 +291,53 @@ class FinalPartialInterval(unittest.TestCase):
         self.assertAlmostEqual(tail["elapsed_s"], 6.0, delta=0.3)
         self.assertAlmostEqual(tail["interval_eps"], 20 / tail["elapsed_s"], delta=0.1)
         self.assertTrue(any("integrity failure" in n for n in r["notes"]))
+
+    @staticmethod
+    def _gaps(samples):
+        ts = [smp["t_s"] for smp in samples]
+        return [round(b - a, 1) for a, b in zip(ts, ts[1:])]
+
+    def test_stalled_tick_uses_the_real_window_and_does_not_cluster_catch_up_samples(self):
+        # duration 60 s, tick every 10 s, the loop stalls at ~5 s for 30 s (first tick observed at ~35 s).
+        # 70 deliveries over ~35 s are ~2 eps (nominal 10 s would say 7) and the missed ticks are skipped.
+        r = self.execute(60, 10, [3], events=35, stall=(5, 30))
+        first = r["samples"][0]
+        self.assertAlmostEqual(first["t_s"], 35.0, delta=0.3)
+        self.assertEqual(first["interval_delivered"], 70)
+        self.assertAlmostEqual(first["interval_eps"], 70 / first["t_s"], delta=0.05)   # ~2.0, not 7.0
+        self.assertLess(first["interval_eps"], 2.5)
+        self.assertTrue(all(g >= 9.0 for g in self._gaps(r["samples"])), self._gaps(r["samples"]))  # no cluster
+        self.assertTrue(any("2 sample tick(s) were missed" in n for n in r["notes"]), r["notes"])
+        # report schema unchanged: the same keys as an on-time sample
+        on_time = self.execute(30, 10, [1], events=10)
+        self.assertEqual(set(first), set(on_time["samples"][0]))
+
+    def test_on_time_ticks_keep_their_nominal_rate_and_skip_nothing(self):
+        r = self.execute(30, 10, [1], events=10)
+        self.assertEqual(self._gaps(r["samples"]), [10.0, 10.0][: len(r["samples"]) - 1])
+        for smp in r["samples"]:
+            self.assertAlmostEqual(smp["interval_eps"], smp["interval_delivered"] / 10.0, delta=0.4)
+        self.assertFalse(any("missed" in n for n in r["notes"]))
+
+    def test_conservation_and_no_clustering_across_stall_layouts(self):
+        layouts = [(60, 10, [3], 35, (5, 30)), (20, 10, [2], 7, (12, 20)), (30, 10, [4], 9, (28, 15)),
+                   (60, 10, [3], 35, None), (12, 10, [4, 5, 3], 10, None)]
+        for duration, interval, lengths, events, stall in layouts:
+            with self.subTest(duration=duration, stall=stall):
+                r = self.execute(duration, interval, lengths, events=events, stall=stall)
+                reported = sum(smp["interval_accepted"] for smp in r["samples"])
+                reported += (r["tail_interval"] or {}).get("interval_accepted", 0)
+                self.assertEqual(reported, events * self.reconcile_args[0])     # each chunk exactly once
+                self.assertTrue(all(g >= 0.9 * interval for g in self._gaps(r["samples"])), self._gaps(r["samples"]))
+                self.assertTrue(all("rss_kb" in smp for smp in r["samples"]))   # samples keep their observations
+                if r["tail_interval"]:
+                    self.assertNotIn("rss_kb", r["tail_interval"])              # the tail is never a sample
+
+    def test_stall_before_the_end_does_not_dilute_or_inflate_the_tail(self):
+        r = self.execute(40, 10, [3], events=35, stall=(8, 25))   # tick at ~33 s, run ends at 40 s
+        tail = r["tail_interval"]
+        if tail:
+            self.assertAlmostEqual(tail["interval_eps"], tail["interval_delivered"] / tail["elapsed_s"], delta=0.05)
 
     def test_markdown_renders_the_final_partial_interval(self):
         r = self.execute(12, 10, [4, 5, 3])
