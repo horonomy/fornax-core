@@ -170,6 +170,14 @@ def exit_code_for(results: list[dict]) -> int:
     return EXIT_PASS if all(r["status"] in ("PASS", "not_set") for r in results) else EXIT_BREACH
 
 
+def _label_lines(rep: dict) -> list[str]:
+    g = rep["git"]
+    if g.get("rev_source") != "supplied":
+        return []
+    return [f"- **Commit label is supplied (--git-rev) and NOT verified against the checkout.** Checkout HEAD at "
+            f"start: `{g.get('observed_head') or 'unknown'}`"]
+
+
 def _identity_line(rep: dict) -> str:
     chk = rep.get("identity_check")
     if chk is None:
@@ -188,6 +196,7 @@ def render_markdown(rep: dict) -> str:
          f"- Label: {rep['label'] or '-'}",
          f"- Commit: `{rep['git']['rev']}` (source={rep['git'].get('rev_source', '?')}, "
          f"dirty={'unknown' if rep['git']['dirty'] is None else rep['git']['dirty']})",
+         *_label_lines(rep),
          f"- Daemon sha256: `{rep['binaries']['daemon_sha256']}`",
          f"- Load harness sha256: `{rep['binaries']['load_harness_sha256']}`",
          f"- Identity at end of run: {_identity_line(rep)}",
@@ -266,7 +275,8 @@ def sha256_file(path: Path) -> str:
 def git_info(rev: str | None) -> dict:
     """The checkout's commit and tracked-file state. `dirty` is None (unknown) when `git status` could not be run:
     a failed status is not evidence of a clean tree. `rev_source` says whether `rev` came from --git-rev (a label
-    that is not checked against the checkout) or from the checkout's HEAD."""
+    that is not checked against the checkout) or from the checkout's HEAD. `observed_head` is always what the
+    checkout's HEAD read gave (None when it could not be read), also when a label was supplied."""
     def run(*a: str) -> str | None:
         try:
             r = subprocess.run(["git", "-C", str(ROOT), *a], capture_output=True, text=True, timeout=30)
@@ -275,7 +285,7 @@ def git_info(rev: str | None) -> dict:
         return r.stdout.strip() if r.returncode == 0 else None
     head = run("rev-parse", "HEAD")
     status = run("status", "--porcelain", "--untracked-files=no")
-    return {"rev": rev or head or "unknown",
+    return {"rev": rev or head or "unknown", "observed_head": head,
             "rev_source": "supplied" if rev else ("git" if head else "unknown"),
             "dirty": None if status is None else bool(status)}
 
@@ -295,11 +305,11 @@ def compare_identity(start: dict, end: dict) -> dict:
     """Compare the two observations (taken before and after the run; nothing in between, so this is NOT a claim of
     continuous identity). `changed` lists fields known to differ; `unknown` lists fields where either observation
     is unknown, so no conclusion is drawn. No acceptance policy: the caller decides what a change means."""
-    pairs = {"git.rev": (start["git"]["rev"], end["git"]["rev"]),
+    pairs = {"git.observed_head": (start["git"]["observed_head"], end["git"]["observed_head"]),
              "git.dirty": (start["git"]["dirty"], end["git"]["dirty"]),
              "daemon_sha256": (start["binaries"]["daemon_sha256"], end["binaries"]["daemon_sha256"]),
              "load_harness_sha256": (start["binaries"]["load_harness_sha256"], end["binaries"]["load_harness_sha256"])}
-    unknown = [k for k, (x, y) in pairs.items() if x is None or y is None or x == "unknown" or y == "unknown"]
+    unknown = [k for k, (x, y) in pairs.items() if x is None or y is None]
     changed = [k for k, (x, y) in pairs.items() if k not in unknown and x != y]
     return {"observed": "start_and_end_only", "changed": changed, "unknown": unknown}
 
