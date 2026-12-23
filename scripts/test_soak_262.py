@@ -259,6 +259,19 @@ class Reconcile(unittest.TestCase):
                 self.assertEqual(res["zero_loss"]["status"], "PASS")
                 self.assertEqual(loss, {"lost": 0, "missing_in_store": 0, "unresolved_misses": 0})
 
+    def test_unordered_p99_values_still_fail_closed(self):
+        nan = float("nan")
+        no_loss = {"lost": 0, "missing_in_store": 0, "unresolved_misses": 0}
+        cases = {"finite p99, nan limit": (1.0, nan), "nan p99, finite limit": (nan, 10.0),
+                 "nan p99, nan limit": (nan, nan)}
+        for name, (p99, lim) in cases.items():
+            for unmeasured in (0, 1):
+                with self.subTest(case=name, late_unmeasured=unmeasured):
+                    r = by_name(s.evaluate_thresholds(samples([1000] * 10), no_loss, p99,
+                                                      {**THR_NONE, "max_p99_ms": lim}, 5, unmeasured))
+                    self.assertEqual(r["p99_ms"]["status"], "FAIL")
+                    self.assertEqual(s.exit_code_for(list(r.values())), s.EXIT_BREACH)
+
     def test_known_breach_stays_a_fail_and_other_controls(self):
         ok = {"id": "a", "outcome": "within_budget", "latency_ms": 20.0}
         late_null = {"id": "b", "outcome": "late", "latency_ms": None}

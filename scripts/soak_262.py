@@ -164,7 +164,8 @@ def evaluate_thresholds(samples: list[dict], loss: dict, p99_ms: float | None,
         out.append({"name": "p99_ms", "status": "not_set", "observed": p99_ms, "limit": None})
     elif p99_ms is None:
         out.append({"name": "p99_ms", "status": "NOT_EVALUATED", "observed": None, "limit": lim})
-    elif p99_ms > lim:
+    elif not p99_ms <= lim:
+        # `not <=` (not `>`): an unordered value (nan observation or limit) fails closed, as it always did.
         out.append({"name": "p99_ms", "status": "FAIL", "observed": p99_ms, "limit": lim})
     elif late_unmeasured > 0:
         out.append({"name": "p99_ms", "status": "NOT_EVALUATED", "observed": p99_ms, "limit": lim,
