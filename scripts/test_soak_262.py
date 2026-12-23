@@ -119,12 +119,13 @@ class FiniteArgs(unittest.TestCase):
                  ("--max-rss-growth-pct", "inf"), ("--max-rss-growth-pct", "nan"),
                  ("--max-p99-ms", "inf"), ("--max-p99-ms", "nan")]
         for opt, val in cases:
-            with self.subTest(opt=opt, val=val), self.assertRaises(s.UsageError) as ctx:
-                if opt == "--duration-s":
-                    self.parse(dur=val)
-                else:
-                    self.parse(opt, val)
-            self.assertIn("finite", str(ctx.exception))
+            with self.subTest(opt=opt, val=val):
+                with self.assertRaises(s.UsageError) as ctx:
+                    if opt == "--duration-s":
+                        self.parse(dur=val)
+                    else:
+                        self.parse(opt, val)
+                self.assertIn("finite", str(ctx.exception))
 
     def test_infinite_duration_with_infinite_interval_is_still_rejected(self):
         with self.assertRaises(s.UsageError):
