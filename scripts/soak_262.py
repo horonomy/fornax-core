@@ -408,16 +408,28 @@ def _chunk_summary(res: Path) -> dict:
 
 def reconcile(db: Path, ledgers: list[Path], integrity_failures: int = 0) -> tuple[dict, dict]:
     """Every ledger id the load harness saw accepted must be in the store (identity, not count)."""
-    outcomes: dict[str, str] = {}
-    lat: list[float] = []
+    # Event ids are fresh UUIDs, one ledger row per id (the load harness counts a repeated id as an integrity
+    # failure). A repeated id is collected per distinct outcome so the verdict cannot depend on row order: an
+    # identical repeat collapses to one row, but contradictory outcomes for one id are unresolved evidence
+    # (counted as loss), never a silent last-row-wins overwrite that can hide an accepted-but-missing event.
+    rows_by_id: dict[str, dict[str, dict]] = {}
     for p in ledgers:
         for line in p.read_text().splitlines():
             r = json.loads(line)
-            outcomes[r["id"]] = r["outcome"]
-            # "late" events committed past the timeout: they are the slowest, so they must count toward p99.
-            if r.get("outcome") in ("within_budget", "late") and r.get("latency_ms") is not None:
-                lat.append(float(r["latency_ms"]))
-    unresolved = integrity_failures + sum(1 for o in outcomes.values() if o == "unresolved_miss")
+            rows_by_id.setdefault(r["id"], {}).setdefault(r["outcome"], r)
+    contradictory = sorted(i for i, by_outcome in rows_by_id.items() if len(by_outcome) > 1)
+    outcomes: dict[str, str] = {}
+    lat: list[float] = []
+    for i, by_outcome in rows_by_id.items():
+        if len(by_outcome) > 1:
+            continue
+        ((outcome, r),) = by_outcome.items()
+        outcomes[i] = outcome
+        # "late" events committed past the timeout: they are the slowest, so they must count toward p99.
+        if outcome in ("within_budget", "late") and r.get("latency_ms") is not None:
+            lat.append(float(r["latency_ms"]))
+    unresolved = (integrity_failures + len(contradictory)
+                  + sum(1 for o in outcomes.values() if o == "unresolved_miss"))
     not_admitted = {"submit_error", "refused_at_connect", "write_failed"}
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
@@ -428,7 +440,8 @@ def reconcile(db: Path, ledgers: list[Path], integrity_failures: int = 0) -> tup
     missing = sorted(accepted - in_store)
     submit_errors = sum(1 for o in outcomes.values() if o in not_admitted)
     committed = len(accepted & in_store)
-    totals = {"submitted": len(outcomes), "committed": committed, "submit_errors": submit_errors,
+    totals = {"submitted": len(outcomes) + len(contradictory), "committed": committed, "submit_errors": submit_errors,
+              "contradictory_duplicate_ids": len(contradictory),
               "missing_in_store": len(missing), "lost": sum(1 for o in outcomes.values() if o == "lost"),
               "p50_ms": percentile(lat, 50), "p99_ms": percentile(lat, 99), "max_ms": max(lat) if lat else None}
     loss = {"lost": totals["lost"], "missing_in_store": len(missing), "unresolved_misses": unresolved}
