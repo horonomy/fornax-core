@@ -242,7 +242,13 @@ class RunIdentity(unittest.TestCase):
         with mock.patch.object(s.subprocess, "run", self.git_returning(head="a" * 40, status="")):
             g = s.git_info("deadbeef")
         self.assertEqual((g["rev"], g["rev_source"]), ("deadbeef", "supplied"))   # HEAD differs, label kept as supplied
+        self.assertEqual(g["observed_head"], "a" * 40)                            # ...and the observed HEAD is retained
         self.assertIs(g["dirty"], False)
+
+    def test_supplied_label_with_failed_head_read_keeps_label_and_unknown_head(self):
+        with mock.patch.object(s.subprocess, "run", self.git_returning(head=None, status="")):
+            g = s.git_info("L")
+        self.assertEqual((g["rev"], g["rev_source"], g["observed_head"]), ("L", "supplied", None))
 
     def test_git_unavailable_does_not_raise_and_is_unknown(self):
         for exc in (OSError("no git"), subprocess.TimeoutExpired("git", 30)):
@@ -251,8 +257,9 @@ class RunIdentity(unittest.TestCase):
             self.assertEqual((g["rev"], g["dirty"]), ("unknown", None))
 
     @staticmethod
-    def ident(rev="r1", dirty=False, d="d1", h="h1"):
-        return {"git": {"rev": rev, "dirty": dirty}, "binaries": {"daemon_sha256": d, "load_harness_sha256": h}}
+    def ident(rev="r1", dirty=False, d="d1", h="h1", label=None):
+        # `rev` is the observed HEAD; `label` (a supplied --git-rev) is what the report names, if any.
+        return {"git": {"rev": label or rev or "unknown", "observed_head": rev, "dirty": dirty}, "binaries": {"daemon_sha256": d, "load_harness_sha256": h}}
 
     def test_compare_stable_identity(self):
         c = s.compare_identity(self.ident(), self.ident())
@@ -260,13 +267,25 @@ class RunIdentity(unittest.TestCase):
 
     def test_compare_reports_each_changed_field(self):
         c = s.compare_identity(self.ident(), self.ident(rev="r2", dirty=True, d="d2", h="h2"))
-        self.assertEqual(sorted(c["changed"]), ["daemon_sha256", "git.dirty", "git.rev", "load_harness_sha256"])
+        self.assertEqual(sorted(c["changed"]), ["daemon_sha256", "git.dirty", "git.observed_head", "load_harness_sha256"])
         self.assertEqual(c["unknown"], [])
+
+    def test_constant_label_does_not_hide_a_changed_checkout(self):
+        c = s.compare_identity(self.ident(rev="A", label="L"), self.ident(rev="B", label="L"))
+        self.assertEqual(c["changed"], ["git.observed_head"])
+
+    def test_constant_label_with_stable_checkout_is_a_clean_control(self):
+        c = s.compare_identity(self.ident(rev="A", label="L"), self.ident(rev="A", label="L"))
+        self.assertEqual((c["changed"], c["unknown"]), ([], []))
+
+    def test_constant_label_does_not_hide_a_failed_head_read(self):
+        c = s.compare_identity(self.ident(rev="A", label="L"), self.ident(rev=None, label="L"))
+        self.assertEqual((c["changed"], c["unknown"]), ([], ["git.observed_head"]))
 
     def test_unknown_on_either_side_draws_no_conclusion(self):
         for start, end, field in [(self.ident(dirty=None), self.ident(dirty=True), "git.dirty"),
                                   (self.ident(), self.ident(d=None), "daemon_sha256"),
-                                  (self.ident(rev="unknown"), self.ident(rev="r1"), "git.rev")]:
+                                  (self.ident(rev=None), self.ident(rev="r1"), "git.observed_head")]:
             with self.subTest(field=field):
                 c = s.compare_identity(start, end)
                 self.assertIn(field, c["unknown"])
@@ -317,6 +336,14 @@ class RunIdentity(unittest.TestCase):
         self.assertEqual(rep["identity_check"]["changed"], ["daemon_sha256"])
         self.assertEqual(rep["verdict"], "PASS")                            # recorded, no acceptance policy invented
         self.assertIn("changed: daemon_sha256", md)
+
+    def test_supplied_label_is_flagged_unverified_in_markdown_with_the_observed_head(self):
+        a, b = self.ident(rev="A", label="L"), self.ident(rev="B", label="L")
+        a["git"]["rev_source"] = b["git"]["rev_source"] = "supplied"
+        rep, _, md = self.run_main([a, b])
+        self.assertIn("NOT verified against the checkout", md)
+        self.assertIn("`A`", md)
+        self.assertEqual(rep["identity_check"]["changed"], ["git.observed_head"])
 
     def test_unknown_dirty_state_is_rendered_unknown(self):
         rep, _, md = self.run_main([self.ident(dirty=None), self.ident(dirty=None)])
