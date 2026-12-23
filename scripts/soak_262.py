@@ -170,15 +170,27 @@ def exit_code_for(results: list[dict]) -> int:
     return EXIT_PASS if all(r["status"] in ("PASS", "not_set") for r in results) else EXIT_BREACH
 
 
+def _identity_line(rep: dict) -> str:
+    chk = rep.get("identity_check")
+    if chk is None:
+        return "not recorded"
+    parts = [f"changed: {', '.join(chk['changed'])}" if chk["changed"] else "no change observed"]
+    if chk["unknown"]:
+        parts.append(f"unknown: {', '.join(chk['unknown'])}")
+    return "; ".join(parts) + " (observed at start and end only, not continuously)"
+
+
 def render_markdown(rep: dict) -> str:
     L = ["# FORNX-262 soak harness report", "",
          "**LOCAL-EQUIVALENT synthetic run. The duration is a parameter, not the required soak "
          "(the required spec is an open founder decision). Not hosted CI, not QA, not a criterion pass.**", "",
          f"- Verdict: **{rep['verdict']}**",
          f"- Label: {rep['label'] or '-'}",
-         f"- Commit: `{rep['git']['rev']}` (dirty={rep['git']['dirty']})",
+         f"- Commit: `{rep['git']['rev']}` (source={rep['git'].get('rev_source', '?')}, "
+         f"dirty={'unknown' if rep['git']['dirty'] is None else rep['git']['dirty']})",
          f"- Daemon sha256: `{rep['binaries']['daemon_sha256']}`",
          f"- Load harness sha256: `{rep['binaries']['load_harness_sha256']}`",
+         f"- Identity at end of run: {_identity_line(rep)}",
          f"- Host: {rep['host']}", f"- Started: {rep['started_utc']}",
          f"- Parameters: `{json.dumps(rep['parameters'], sort_keys=True)}`",
          f"- Actual load duration: {rep['actual_duration_s']:.1f} s", "",
@@ -252,11 +264,44 @@ def sha256_file(path: Path) -> str:
 
 
 def git_info(rev: str | None) -> dict:
-    def run(*a: str) -> str:
-        r = subprocess.run(["git", "-C", str(ROOT), *a], capture_output=True, text=True, timeout=30)
-        return r.stdout.strip() if r.returncode == 0 else ""
-    return {"rev": rev or run("rev-parse", "HEAD") or "unknown",
-            "dirty": bool(run("status", "--porcelain", "--untracked-files=no"))}
+    """The checkout's commit and tracked-file state. `dirty` is None (unknown) when `git status` could not be run:
+    a failed status is not evidence of a clean tree. `rev_source` says whether `rev` came from --git-rev (a label
+    that is not checked against the checkout) or from the checkout's HEAD."""
+    def run(*a: str) -> str | None:
+        try:
+            r = subprocess.run(["git", "-C", str(ROOT), *a], capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout.strip() if r.returncode == 0 else None
+    head = run("rev-parse", "HEAD")
+    status = run("status", "--porcelain", "--untracked-files=no")
+    return {"rev": rev or head or "unknown",
+            "rev_source": "supplied" if rev else ("git" if head else "unknown"),
+            "dirty": None if status is None else bool(status)}
+
+
+def observe_identity(a: argparse.Namespace) -> dict:
+    """One observation of the inputs under test. A hash that cannot be read is None (unknown), not an error."""
+    def digest(path: Path) -> str | None:
+        try:
+            return sha256_file(path)
+        except OSError:
+            return None
+    return {"git": git_info(a.git_rev),
+            "binaries": {"daemon_sha256": digest(a.daemon), "load_harness_sha256": digest(a.load_harness)}}
+
+
+def compare_identity(start: dict, end: dict) -> dict:
+    """Compare the two observations (taken before and after the run; nothing in between, so this is NOT a claim of
+    continuous identity). `changed` lists fields known to differ; `unknown` lists fields where either observation
+    is unknown, so no conclusion is drawn. No acceptance policy: the caller decides what a change means."""
+    pairs = {"git.rev": (start["git"]["rev"], end["git"]["rev"]),
+             "git.dirty": (start["git"]["dirty"], end["git"]["dirty"]),
+             "daemon_sha256": (start["binaries"]["daemon_sha256"], end["binaries"]["daemon_sha256"]),
+             "load_harness_sha256": (start["binaries"]["load_harness_sha256"], end["binaries"]["load_harness_sha256"])}
+    unknown = [k for k, (x, y) in pairs.items() if x is None or y is None or x == "unknown" or y == "unknown"]
+    changed = [k for k, (x, y) in pairs.items() if k not in unknown and x != y]
+    return {"observed": "start_and_end_only", "changed": changed, "unknown": unknown}
 
 
 def free_port() -> int:
@@ -452,12 +497,14 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, on_signal)
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     try:
+        identity_start = observe_identity(a)
         result = run.execute()
     except (RunError, KeyboardInterrupt, OSError, ValueError, KeyError, sqlite3.Error) as e:
         print(f"run error: {e}", file=sys.stderr)
         return EXIT_RUN_ERROR
     finally:
         run.cleanup()
+    identity_end = observe_identity(a)
     thr = {k: getattr(a, k) for k in ("max_rss_growth_pct", "max_fd_growth", "max_thread_growth", "max_p99_ms")}
     results = evaluate_thresholds(result["samples"], result["loss"], result["totals"]["p99_ms"], thr, a.min_samples)
     code = exit_code_for(results)
@@ -465,9 +512,10 @@ def main(argv: list[str] | None = None) -> int:
               if k not in ("out_dir", "daemon", "load_harness", "label", "git_rev")}
     rep = {"verdict": "PASS" if code == EXIT_PASS else "THRESHOLD_BREACH",
            "scope": "LOCAL-EQUIVALENT synthetic; duration is a parameter, not the required soak",
-           "label": a.label, "git": git_info(a.git_rev), "started_utc": started,
+           "label": a.label, "git": identity_start["git"], "started_utc": started,
            "host": f"{platform.system()} {platform.machine()} {platform.release()}",
-           "binaries": {"daemon_sha256": sha256_file(a.daemon), "load_harness_sha256": sha256_file(a.load_harness)},
+           "binaries": identity_start["binaries"], "identity_end": identity_end,
+           "identity_check": compare_identity(identity_start, identity_end),
            "parameters": params, "thresholds": results, **result}
     a.out_dir.mkdir(parents=True, exist_ok=True)
     (a.out_dir / "soak-report.json").write_text(json.dumps(rep, indent=2) + "\n")
