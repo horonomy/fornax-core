@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import soak_262 as s
@@ -207,6 +208,120 @@ class Orchestration(unittest.TestCase):
         proc.wait(timeout=30)
         self.assertEqual(proc.returncode, s.EXIT_RUN_ERROR)
         self.assertEqual(self.leftover_homes(), before)
+
+
+class RunIdentity(unittest.TestCase):
+    """Identity of the inputs under test: pure mocks, no real binary, no git on the checkout, no process."""
+
+    @staticmethod
+    def git_returning(head="h" * 40, status=""):
+        def fake_run(cmd, **kw):
+            sub = cmd[3]
+            out = {"rev-parse": head, "status": status}[sub]
+            return subprocess.CompletedProcess(cmd, 0 if out is not None else 128, stdout=out or "", stderr="")
+        return fake_run
+
+    def test_failed_status_is_unknown_not_clean(self):
+        with mock.patch.object(s.subprocess, "run", self.git_returning(status=None)):
+            g = s.git_info(None)
+        self.assertIsNone(g["dirty"])
+        self.assertEqual((g["rev"], g["rev_source"]), ("h" * 40, "git"))
+
+    def test_clean_and_dirty_status(self):
+        with mock.patch.object(s.subprocess, "run", self.git_returning(status="")):
+            self.assertIs(s.git_info(None)["dirty"], False)
+        with mock.patch.object(s.subprocess, "run", self.git_returning(status=" M scripts/soak_262.py")):
+            self.assertIs(s.git_info(None)["dirty"], True)
+
+    def test_failed_rev_parse_is_unknown(self):
+        with mock.patch.object(s.subprocess, "run", self.git_returning(head=None)):
+            g = s.git_info(None)
+        self.assertEqual((g["rev"], g["rev_source"]), ("unknown", "unknown"))
+
+    def test_supplied_rev_is_a_label_not_checked_against_the_checkout(self):
+        with mock.patch.object(s.subprocess, "run", self.git_returning(head="a" * 40, status="")):
+            g = s.git_info("deadbeef")
+        self.assertEqual((g["rev"], g["rev_source"]), ("deadbeef", "supplied"))   # HEAD differs, label kept as supplied
+        self.assertIs(g["dirty"], False)
+
+    def test_git_unavailable_does_not_raise_and_is_unknown(self):
+        for exc in (OSError("no git"), subprocess.TimeoutExpired("git", 30)):
+            with self.subTest(exc=type(exc).__name__), mock.patch.object(s.subprocess, "run", side_effect=exc):
+                g = s.git_info(None)
+            self.assertEqual((g["rev"], g["dirty"]), ("unknown", None))
+
+    @staticmethod
+    def ident(rev="r1", dirty=False, d="d1", h="h1"):
+        return {"git": {"rev": rev, "dirty": dirty}, "binaries": {"daemon_sha256": d, "load_harness_sha256": h}}
+
+    def test_compare_stable_identity(self):
+        c = s.compare_identity(self.ident(), self.ident())
+        self.assertEqual((c["changed"], c["unknown"], c["observed"]), ([], [], "start_and_end_only"))
+
+    def test_compare_reports_each_changed_field(self):
+        c = s.compare_identity(self.ident(), self.ident(rev="r2", dirty=True, d="d2", h="h2"))
+        self.assertEqual(sorted(c["changed"]), ["daemon_sha256", "git.dirty", "git.rev", "load_harness_sha256"])
+        self.assertEqual(c["unknown"], [])
+
+    def test_unknown_on_either_side_draws_no_conclusion(self):
+        for start, end, field in [(self.ident(dirty=None), self.ident(dirty=True), "git.dirty"),
+                                  (self.ident(), self.ident(d=None), "daemon_sha256"),
+                                  (self.ident(rev="unknown"), self.ident(rev="r1"), "git.rev")]:
+            with self.subTest(field=field):
+                c = s.compare_identity(start, end)
+                self.assertIn(field, c["unknown"])
+                self.assertNotIn(field, c["changed"])
+
+    def test_unreadable_binary_is_unknown_not_a_crash(self):
+        a = s.build_parser().parse_args(["--daemon", "/x", "--load-harness", "/y", "--duration-s", "1",
+                                         "--out-dir", "/nonexistent-never-written"])
+        with mock.patch.object(s.subprocess, "run", self.git_returning()), \
+                mock.patch.object(s, "sha256_file", side_effect=OSError("gone")):
+            o = s.observe_identity(a)
+        self.assertEqual(o["binaries"], {"daemon_sha256": None, "load_harness_sha256": None})
+
+    def run_main(self, observations):
+        """main() with a fake Run and scripted identity observations; returns (report dict, call order)."""
+        calls = []
+        tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, tmp, True)
+        it = iter(observations)
+
+        class FakeRun:
+            def __init__(self, a): pass
+            def execute(self):
+                calls.append("execute")
+                return {"samples": [], "loss": {}, "totals": {"p99_ms": None}, "actual_duration_s": 1.0, "notes": []}
+            def cleanup(self): calls.append("cleanup")
+
+        def observe(a):
+            calls.append("observe"); return next(it)
+
+        with mock.patch.object(s, "Run", FakeRun), mock.patch.object(s, "observe_identity", observe), \
+                mock.patch.object(s, "evaluate_thresholds", lambda *x, **k: []):
+            code = s.main(["--daemon", sys.executable, "--load-harness", sys.executable, "--duration-s", "60",
+                           "--out-dir", str(tmp)])
+        self.assertEqual(code, s.EXIT_PASS)
+        return json.loads((tmp / "soak-report.json").read_text()), calls, (tmp / "soak-report.md").read_text()
+
+    def test_identity_is_observed_before_and_after_execute(self):
+        rep, calls, md = self.run_main([self.ident(), self.ident()])
+        self.assertEqual(calls, ["observe", "execute", "cleanup", "observe"])
+        self.assertEqual(rep["identity_check"]["changed"], [])
+        self.assertIn("no change observed", md)
+        self.assertIn("start and end only, not continuously", md)
+
+    def test_rebuilt_binary_during_run_is_recorded_and_start_identity_is_what_the_report_names(self):
+        rep, _, md = self.run_main([self.ident(d="old"), self.ident(d="new")])
+        self.assertEqual(rep["binaries"]["daemon_sha256"], "old")           # the start observation, not the end one
+        self.assertEqual(rep["identity_end"]["binaries"]["daemon_sha256"], "new")
+        self.assertEqual(rep["identity_check"]["changed"], ["daemon_sha256"])
+        self.assertEqual(rep["verdict"], "PASS")                            # recorded, no acceptance policy invented
+        self.assertIn("changed: daemon_sha256", md)
+
+    def test_unknown_dirty_state_is_rendered_unknown(self):
+        rep, _, md = self.run_main([self.ident(dirty=None), self.ident(dirty=None)])
+        self.assertIn("dirty=unknown", md)
+        self.assertIn("unknown: git.dirty", md)
 
 
 class Reconcile(unittest.TestCase):
