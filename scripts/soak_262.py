@@ -134,8 +134,12 @@ def growth(samples: list[dict], key: str) -> dict | None:
 
 
 def evaluate_thresholds(samples: list[dict], loss: dict, p99_ms: float | None,
-                        thr: dict, min_samples: int) -> list[dict]:
-    """Each result: name, status in PASS/FAIL/NOT_EVALUATED/not_set, observed, limit."""
+                        thr: dict, min_samples: int, late_unmeasured: int = 0) -> list[dict]:
+    """Each result: name, status in PASS/FAIL/NOT_EVALUATED/not_set, observed, limit.
+
+    `late_unmeasured` counts durable events that missed the budget but carry no latency (found only at
+    reconciliation). They are not loss, but the tail is then incomplete: a measured p99 within the limit cannot
+    be reported PASS, while a measured p99 already over the limit stays a FAIL."""
     out: list[dict] = []
     lost = loss.get("lost", 0) + loss.get("missing_in_store", 0) + loss.get("unresolved_misses", 0)
     out.append({"name": "zero_loss", "status": "PASS" if lost == 0 else "FAIL",
@@ -160,9 +164,13 @@ def evaluate_thresholds(samples: list[dict], loss: dict, p99_ms: float | None,
         out.append({"name": "p99_ms", "status": "not_set", "observed": p99_ms, "limit": None})
     elif p99_ms is None:
         out.append({"name": "p99_ms", "status": "NOT_EVALUATED", "observed": None, "limit": lim})
+    elif p99_ms > lim:
+        out.append({"name": "p99_ms", "status": "FAIL", "observed": p99_ms, "limit": lim})
+    elif late_unmeasured > 0:
+        out.append({"name": "p99_ms", "status": "NOT_EVALUATED", "observed": p99_ms, "limit": lim,
+                    "late_unmeasured": late_unmeasured})
     else:
-        out.append({"name": "p99_ms", "status": "PASS" if p99_ms <= lim else "FAIL",
-                    "observed": p99_ms, "limit": lim})
+        out.append({"name": "p99_ms", "status": "PASS", "observed": p99_ms, "limit": lim})
     return out
 
 
@@ -387,6 +395,9 @@ class Run:
         clean = self._stop_daemon()
         notes.append(f"daemon stopped cleanly on SIGTERM: {clean}")
         totals, loss = reconcile(self.home / "fornax.db", ledgers, integrity_failures)
+        if totals.get("late_unmeasured"):
+            notes.append(f"{totals['late_unmeasured']} durable late event(s) have no measured latency: "
+                         "p99/max cover only the measured events")
         totals["throughput_eps"] = round(totals["committed"] / actual, 2) if actual else None
         return {"samples": samples, "totals": totals, "loss": loss, "actual_duration_s": actual, "notes": notes}
 
@@ -410,6 +421,7 @@ def reconcile(db: Path, ledgers: list[Path], integrity_failures: int = 0) -> tup
     """Every ledger id the load harness saw accepted must be in the store (identity, not count)."""
     outcomes: dict[str, str] = {}
     lat: list[float] = []
+    late_unmeasured: set[str] = set()
     for p in ledgers:
         for line in p.read_text().splitlines():
             r = json.loads(line)
@@ -417,6 +429,8 @@ def reconcile(db: Path, ledgers: list[Path], integrity_failures: int = 0) -> tup
             # "late" events committed past the timeout: they are the slowest, so they must count toward p99.
             if r.get("outcome") in ("within_budget", "late") and r.get("latency_ms") is not None:
                 lat.append(float(r["latency_ms"]))
+            elif r.get("outcome") == "late":
+                late_unmeasured.add(r["id"])  # durable but found only at reconciliation: latency unknown
     unresolved = integrity_failures + sum(1 for o in outcomes.values() if o == "unresolved_miss")
     not_admitted = {"submit_error", "refused_at_connect", "write_failed"}
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
@@ -430,6 +444,7 @@ def reconcile(db: Path, ledgers: list[Path], integrity_failures: int = 0) -> tup
     committed = len(accepted & in_store)
     totals = {"submitted": len(outcomes), "committed": committed, "submit_errors": submit_errors,
               "missing_in_store": len(missing), "lost": sum(1 for o in outcomes.values() if o == "lost"),
+              "late_unmeasured": len(late_unmeasured),
               "p50_ms": percentile(lat, 50), "p99_ms": percentile(lat, 99), "max_ms": max(lat) if lat else None}
     loss = {"lost": totals["lost"], "missing_in_store": len(missing), "unresolved_misses": unresolved}
     return totals, loss
@@ -459,7 +474,8 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         run.cleanup()
     thr = {k: getattr(a, k) for k in ("max_rss_growth_pct", "max_fd_growth", "max_thread_growth", "max_p99_ms")}
-    results = evaluate_thresholds(result["samples"], result["loss"], result["totals"]["p99_ms"], thr, a.min_samples)
+    results = evaluate_thresholds(result["samples"], result["loss"], result["totals"]["p99_ms"], thr, a.min_samples,
+                                  result["totals"].get("late_unmeasured", 0))
     code = exit_code_for(results)
     params = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()
               if k not in ("out_dir", "daemon", "load_harness", "label", "git_rev")}

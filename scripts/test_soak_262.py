@@ -234,6 +234,44 @@ class Reconcile(unittest.TestCase):
             self.assertGreaterEqual(totals["p99_ms"], 900.0)
             self.assertEqual(loss["missing_in_store"], 0)
 
+    def _evaluate(self, rows, limit):
+        with tempfile.TemporaryDirectory() as d:
+            totals, loss = s.reconcile(self._db(d, [r["id"] for r in rows]), [self._ledger(d, rows)])
+        thr = {**THR_NONE, "max_p99_ms": limit}
+        res = s.evaluate_thresholds(samples([1000] * 10), loss, totals["p99_ms"], thr, 5,
+                                    totals["late_unmeasured"])
+        return totals, loss, by_name(res), s.exit_code_for(res)
+
+    def test_late_event_without_latency_is_not_a_p99_pass_in_either_order(self):
+        ok = {"id": "a", "outcome": "within_budget", "latency_ms": 1.0}
+        late_null = {"id": "b", "outcome": "late", "latency_ms": None}
+        late_absent = {"id": "b", "outcome": "late"}
+        for name, rows in {"ok,null": [ok, late_null], "null,ok": [late_null, ok],
+                           "ok,absent": [ok, late_absent], "absent,ok": [late_absent, ok]}.items():
+            with self.subTest(rows=name):
+                totals, loss, res, code = self._evaluate(rows, 10)
+                self.assertEqual((totals["late_unmeasured"], totals["p99_ms"]), (1, 1.0))  # nothing invented
+                self.assertEqual(res["p99_ms"]["status"], "NOT_EVALUATED")
+                self.assertEqual(code, s.EXIT_BREACH)
+                # durable events are not loss
+                self.assertEqual(res["zero_loss"]["status"], "PASS")
+                self.assertEqual(loss, {"lost": 0, "missing_in_store": 0, "unresolved_misses": 0})
+
+    def test_known_breach_stays_a_fail_and_other_controls(self):
+        ok = {"id": "a", "outcome": "within_budget", "latency_ms": 20.0}
+        late_null = {"id": "b", "outcome": "late", "latency_ms": None}
+        _, _, res, code = self._evaluate([ok, late_null], 10)
+        self.assertEqual(res["p99_ms"]["status"], "FAIL")      # measured 20 ms > 10: not masked as NOT_EVALUATED
+        self.assertEqual(code, s.EXIT_BREACH)
+        # no threshold set: stays not_set, the run is not failed for the missing latency, the count is visible
+        totals, _, res, code = self._evaluate([{"id": "a", "outcome": "within_budget", "latency_ms": 1.0}, late_null], None)
+        self.assertEqual(res["p99_ms"]["status"], "not_set")
+        self.assertEqual((code, totals["late_unmeasured"]), (s.EXIT_PASS, 1))
+        # fully observed: a measured late event within the limit and plain events still PASS
+        measured = {"id": "b", "outcome": "late", "latency_ms": 5.0}
+        totals, _, res, code = self._evaluate([{"id": "a", "outcome": "within_budget", "latency_ms": 1.0}, measured], 10)
+        self.assertEqual((res["p99_ms"]["status"], code, totals["late_unmeasured"]), ("PASS", s.EXIT_PASS, 0))
+
     def test_missing_event_is_loss_and_unadmitted_is_not(self):
         with tempfile.TemporaryDirectory() as d:
             rows = [{"id": "a", "outcome": "within_budget", "latency_ms": 1.0},
