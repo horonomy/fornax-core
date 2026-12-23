@@ -104,6 +104,52 @@ class Args(unittest.TestCase):
 
 
 class Report(unittest.TestCase):
+    def _chunk(self, **kw):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "chunk.json"
+            p.write_text(json.dumps(kw))
+            return s._chunk_summary(p)
+
+    def test_chunk_without_within_budget_events_has_no_latency(self):
+        late = self._chunk(submitted=10, committed=0, committed_within_budget=0, late_committed=10,
+                           p50_ms=0.0, p99_ms=0.0)
+        self.assertEqual((late["committed"], late["late"], late["p50_ms"], late["p99_ms"]), (0, 10, None, None))
+        missing = self._chunk(submitted=4, committed=4)             # older stub shape: no percentile fields
+        self.assertEqual((missing["p50_ms"], missing["p99_ms"]), (None, None))
+
+    def test_measured_zero_latency_stays_zero(self):
+        zero = self._chunk(submitted=10, committed=10, late_committed=0, p50_ms=0.0, p99_ms=0.0)
+        self.assertEqual((zero["p50_ms"], zero["p99_ms"]), (0.0, 0.0))
+        self.assertEqual(s.interval_stats([zero], 5.0)["interval_p50_ms"], 0.0)
+
+    def test_interval_p50_p99_ignore_unmeasured_chunks_in_any_order(self):
+        late = self._chunk(submitted=10, committed=0, late_committed=10, p50_ms=0.0, p99_ms=0.0)
+        meas = self._chunk(submitted=10, committed=10, late_committed=0, p50_ms=8.0, p99_ms=9.0)
+        for name, chunks in {"late,meas": [late, meas], "meas,late": [meas, late]}.items():
+            with self.subTest(order=name):
+                r = s.interval_stats(chunks, 5.0)
+                self.assertEqual((r["interval_p50_ms"], r["interval_p99_ms"]), (8.0, 9.0))  # no 0.0 in the median
+                self.assertEqual((r["interval_accepted"], r["interval_delivered"], r["interval_late_committed"]),
+                                 (20, 10, 10))
+                self.assertEqual(r["interval_eps"], 2.0)
+        only_late = s.interval_stats([late], 5.0)
+        self.assertEqual((only_late["interval_p50_ms"], only_late["interval_p99_ms"]), (None, None))
+        self.assertEqual((only_late["interval_delivered"], only_late["interval_late_committed"]), (0, 10))
+        self.assertEqual(s.interval_stats([], 5.0)["interval_p50_ms"], None)
+
+    def test_markdown_labels_and_missing_latency(self):
+        rep = {"verdict": "PASS", "label": "t", "git": {"rev": "abc", "dirty": False},
+               "binaries": {"daemon_sha256": "d", "load_harness_sha256": "h"}, "host": "x", "started_utc": "z",
+               "parameters": {"duration_s": 1}, "actual_duration_s": 1.0, "totals": {"submitted": 1},
+               "thresholds": [], "notes": [],
+               "samples": [{"t_s": 1.0, **s.interval_stats([self._chunk(submitted=3, committed=0, late_committed=3)], 5.0)},
+                           {"t_s": 2.0, **s.interval_stats([self._chunk(submitted=3, committed=3, p50_ms=0.0, p99_ms=0.0)], 5.0)}]}
+        md = s.render_markdown(rep)
+        self.assertIn("delivered (within budget)", md)
+        self.assertIn("| late |", md.replace("| late | eps", "| late |"))
+        self.assertIn("| 3 | 0 | 3 | 0.0 | n/a | n/a |", md)       # all-late interval: counted, no latency
+        self.assertIn("| 3 | 3 | 0 | 0.6 | 0.0 | 0.0 |", md)       # measured zero stays 0.0
+
     def test_markdown_states_scope_and_rows(self):
         rep = {"verdict": "PASS", "label": "t", "git": {"rev": "abc", "dirty": False},
                "binaries": {"daemon_sha256": "d", "load_harness_sha256": "h"}, "host": "x", "started_utc": "z",

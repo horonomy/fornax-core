@@ -191,12 +191,17 @@ def render_markdown(rep: dict) -> str:
     for r in rep["thresholds"]:
         L.append(f"| {r['name']} | {r['status']} | {r['observed']} | {r['limit']} |")
     L += ["", "## Per-interval samples", "",
-          "| t (s) | rss_kb | fds | threads | wal_B | db_B | accepted | delivered | eps | p50 ms | p99 ms |",
-          "|---|---|---|---|---|---|---|---|---|---|---|"]
+          "| t (s) | rss_kb | fds | threads | wal_B | db_B | accepted | delivered (within budget) | late | eps "
+          "| p50 ms | p99 ms |",
+          "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for s in rep["samples"]:
-        L.append("| " + " | ".join(str(s.get(k)) for k in (
-            "t_s", "rss_kb", "fds", "threads", "wal_bytes", "db_bytes",
-            "interval_accepted", "interval_delivered", "interval_eps", "interval_p50_ms", "interval_p99_ms")) + " |")
+        cells = [str(s.get(k)) for k in ("t_s", "rss_kb", "fds", "threads", "wal_bytes", "db_bytes",
+                                         "interval_accepted", "interval_delivered", "interval_late_committed",
+                                         "interval_eps")]
+        cells += ["n/a" if s.get(k) is None else str(s[k]) for k in ("interval_p50_ms", "interval_p99_ms")]
+        L.append("| " + " | ".join(cells) + " |")
+    L += ["", "p50/p99 are n/a for an interval with no within-budget latency; late events are counted in `late` "
+          "and are not in `delivered`."]
     if rep.get("notes"):
         L += ["", "## Notes", ""] + [f"- {n}" for n in rep["notes"]]
     return "\n".join(L) + "\n"
@@ -343,13 +348,7 @@ class Run:
             s = {"t_s": round(now - t0, 1), **sample_pid(pid),
                  "wal_bytes": file_size(self.home / "fornax.db-wal"),
                  "db_bytes": file_size(self.home / "fornax.db")}
-            acc = sum(c["submitted"] for c in interval_chunks)
-            dlv = sum(c["committed"] for c in interval_chunks)
-            interval = a.sample_interval_s
-            s.update(interval_accepted=acc, interval_delivered=dlv, interval_eps=round(dlv / interval, 2),
-                     interval_p50_ms=(statistics.median([c["p50_ms"] for c in interval_chunks])
-                                      if interval_chunks else None),
-                     interval_p99_ms=(max(c["p99_ms"] for c in interval_chunks) if interval_chunks else None))
+            s.update(interval_stats(interval_chunks, a.sample_interval_s))
             interval_chunks.clear()
             samples.append(s)
 
@@ -401,9 +400,32 @@ class Run:
 
 
 def _chunk_summary(res: Path) -> dict:
+    """One load-harness chunk. `committed` is the within-budget count and the percentiles are computed over exactly
+    those events; the harness reports 0.0 when there are none, which is a placeholder, not a measurement. So the
+    latencies are None unless at least one within-budget event exists (a measured 0.0 stays 0.0). Late events are
+    counted separately (`late`)."""
     d = json.loads(res.read_text())
-    return {"submitted": d.get("submitted", 0), "committed": d.get("committed", 0),
-            "p50_ms": d.get("p50_ms") or 0.0, "p99_ms": d.get("p99_ms") or 0.0}
+    committed = d.get("committed", 0)
+
+    def measured(key: str) -> float | None:
+        v = d.get(key)
+        return float(v) if committed > 0 and v is not None else None
+
+    return {"submitted": d.get("submitted", 0), "committed": committed, "late": d.get("late_committed", 0),
+            "p50_ms": measured("p50_ms"), "p99_ms": measured("p99_ms")}
+
+
+def interval_stats(chunks: list[dict], interval_s: float) -> dict:
+    """Per-sample interval figures from chunk summaries. Chunks without a measured latency add to the counts but
+    never to p50/p99 (None when no chunk in the interval measured one): no 0.0 placeholder drags the median."""
+    delivered = sum(c["committed"] for c in chunks)
+    p50s = [c["p50_ms"] for c in chunks if c["p50_ms"] is not None]
+    p99s = [c["p99_ms"] for c in chunks if c["p99_ms"] is not None]
+    return {"interval_accepted": sum(c["submitted"] for c in chunks), "interval_delivered": delivered,
+            "interval_late_committed": sum(c.get("late", 0) for c in chunks),
+            "interval_eps": round(delivered / interval_s, 2),
+            "interval_p50_ms": statistics.median(p50s) if p50s else None,
+            "interval_p99_ms": max(p99s) if p99s else None}
 
 
 def reconcile(db: Path, ledgers: list[Path], integrity_failures: int = 0) -> tuple[dict, dict]:
