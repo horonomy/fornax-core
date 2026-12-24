@@ -24,6 +24,12 @@ daemon, verifiers, adapters, and CLI (see Quick Start below); the prior
 bootstrap implementation this was replayed from is preserved in full at tag
 `archive-v0.0.1-bootstrap` / branch `archive/pre-pr-governance-20260828`.
 
+Versions: the `Cargo.toml` version on `main` is 0.0.9, which is in development
+and has no tag. The latest stable release is v0.0.7; v0.0.8 is a GitHub
+pre-release (Developer Preview). GitHub releases attach a checksum file only,
+not prebuilt binaries, so you build from source. This README describes `main`,
+so text that names v0.0.9 describes work that is not released yet.
+
 Jira: FORNX-20 (epic), FORNX-52 (this migration).
 
 ## Quick Start
@@ -83,14 +89,18 @@ and `Stop` hook entries that invoke `fornax-hook-claude` —
 running it again is a no-op, and it never touches any other hook or setting
 already in that file. The entries use the absolute path of the
 `fornax-hook-claude` that sits next to the `fornax` you ran, so a downloaded
-release works without being on `PATH`. If that file is missing, or its path
-contains spaces or shell metacharacters, install writes the bare name, says so,
-and `fornax-hook-claude` must then be on `PATH` for Claude Code to find it.
+release works without being on `PATH`. If that file is missing or not executable, its path
+contains spaces or shell metacharacters, it is unsafe to pin (owned by another
+user, or group- or world-writable), or the running binary has no directory or
+its path cannot be resolved, install writes the bare name, says so, and `fornax-hook-claude` must then be on `PATH` for Claude Code to find it.
 Re-running install from a newer location updates the existing entries in
 place; if no sibling is usable but an existing absolute entry still works, it
-is kept (with a warning). The path is canonicalized, so a Homebrew install
-records the versioned Cellar path: re-run `fornax install claude-code` after
-an upgrade (doctor flags a path that no longer exists). Entries are matched by
+is kept (with a warning). The path is built from the canonical (symlink-resolved) directory of the
+running `fornax`, so a `fornax` reached through a symlink records the real
+directory; for a Homebrew install this is expected to be the versioned Cellar
+directory (not checked on a Homebrew install), so re-run
+`fornax install claude-code` after an upgrade (doctor flags a path that no
+longer exists). Entries are matched by
 the exact file name `fornax-hook-claude`, so a user-owned absolute hook with
 that exact name is treated as Fornax's. To stop Fornax observing Claude Code sessions and return the
 file to a clean state:
@@ -193,10 +203,11 @@ surfaced (fixed).
 Everything above reads/writes under `$FORNAX_HOME` (default `~/.fornax`): an
 on-disk SQLite database, a Unix domain socket, and a localhost-only HTTP API.
 Nothing leaves your machine unless you explicitly turn on cloud sync
-(`FORNAX_CLOUD_SYNC_ENABLED`, see below) — there is no telemetry and no
-hosted Beta/production service to opt out of, because none exists at this
-version. `$FORNAX_HOME`'s on-disk schema is not yet guaranteed stable across
-releases.
+(`FORNAX_CLOUD_SYNC_ENABLED`, see below) — there is no telemetry. A hosted Beta
+dashboard exists at `fornax.horo.run`; uploading to it is opt-in (cloud sync is
+off by default), and its findings, devices and sessions endpoints reject a
+request that carries no credential. `$FORNAX_HOME`'s on-disk schema is not yet
+guaranteed stable across releases.
 
 Claude Code and Codex CLI support is not symmetric: Codex's hook surface is
 opt-in and can be admin-disabled, so its adapter relies primarily on tailing

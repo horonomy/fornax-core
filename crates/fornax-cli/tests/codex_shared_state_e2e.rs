@@ -8,14 +8,44 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
+
+/// Linux refuses `exec` of a file that any process still holds open for writing
+/// (`ETXTBSY`). The tests copy the `fornax` binary and run it at once; if another
+/// test thread forks between the copy's `open` and its `close`, the child holds
+/// the write descriptor until its own `exec`, so the first run can fail with
+/// "Text file busy" although nothing is wrong. The condition clears within
+/// milliseconds, so retry only that error, a bounded number of times.
+const ETXTBSY: i32 = 26;
+const BUSY_RETRIES: u32 = 8;
+
+fn retry_while_busy<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match attempt() {
+            Err(e) if e.raw_os_error() == Some(ETXTBSY) && tries < BUSY_RETRIES => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(25 * u64::from(tries)));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// How a `World` starts the `fornax` it runs. Real worlds use `c.output()`; a
+/// test of the launch path itself swaps in its own per-World launcher, so no
+/// process-global state is touched and ordinary e2e tests stay real.
+type Launcher = Box<dyn Fn(&mut Command) -> io::Result<Output>>;
 
 struct World {
     root: PathBuf,
     home: PathBuf,
     fornax_home: PathBuf,
     bin: PathBuf,
+    launcher: Launcher,
 }
 
 #[allow(dead_code)] // the plist helpers are only used by the macOS-gated tests
@@ -35,7 +65,13 @@ impl World {
             root,
             home,
             bin,
+            launcher: Box::new(|c| c.output()),
         }
+    }
+
+    fn with_launcher(mut self, launcher: Launcher) -> Self {
+        self.launcher = launcher;
+        self
     }
 
     fn codex_dir(&self, name: &str) -> PathBuf {
@@ -55,7 +91,7 @@ impl World {
             Some(d) => c.env("CODEX_HOME", d),
             None => c.env_remove("CODEX_HOME"),
         };
-        c.output().unwrap()
+        retry_while_busy(|| (self.launcher)(&mut c)).unwrap()
     }
 
     fn plist(&self) -> PathBuf {
@@ -337,4 +373,134 @@ fn a_foreign_plist_is_reported_as_untouched_not_as_a_kept_fornax_autostart() {
     assert!(out(&un).contains("leaving it alone"), "{}", out(&un));
     assert!(!out(&un).contains("left in place"), "{}", out(&un));
     assert!(!out(&un).contains("launchctl bootout"), "{}", out(&un));
+}
+
+#[test]
+fn retry_while_busy_retries_only_text_file_busy_and_is_bounded() {
+    use std::cell::Cell;
+    let busy = || io::Error::from_raw_os_error(ETXTBSY);
+
+    let calls = Cell::new(0);
+    let out = retry_while_busy(|| {
+        calls.set(calls.get() + 1);
+        if calls.get() < 3 {
+            Err(busy())
+        } else {
+            Ok(7)
+        }
+    });
+    assert_eq!(out.unwrap(), 7);
+    assert_eq!(calls.get(), 3, "two busy failures, then success");
+
+    let calls = Cell::new(0);
+    let out: io::Result<()> = retry_while_busy(|| {
+        calls.set(calls.get() + 1);
+        Err(io::Error::from_raw_os_error(2)) // ENOENT is a real failure
+    });
+    assert_eq!(out.unwrap_err().raw_os_error(), Some(2));
+    assert_eq!(calls.get(), 1, "a different error is never retried");
+
+    let calls = Cell::new(0);
+    let out: io::Result<()> = retry_while_busy(|| {
+        calls.set(calls.get() + 1);
+        Err(busy())
+    });
+    assert_eq!(out.unwrap_err().raw_os_error(), Some(ETXTBSY));
+    assert_eq!(
+        calls.get(),
+        BUSY_RETRIES + 1,
+        "gives up after the bound and reports the error"
+    );
+}
+
+/// `World::run` is the path every e2e test launches through, so these drive it
+/// itself with a per-World launcher that fails on a schedule. Nothing is timed
+/// and no real process or process-global hook is involved.
+mod world_run_launch {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::process::ExitStatus;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn launched() -> Output {
+        Output {
+            status: ExitStatus::from_raw(0),
+            stdout: b"launched".to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    /// A launcher that returns `fail(attempt_index)` while it is `Some`, then a
+    /// synthetic success, and counts every attempt.
+    fn scripted(
+        attempts: &Arc<AtomicUsize>,
+        fail: impl Fn(usize) -> Option<io::Error> + 'static,
+    ) -> Launcher {
+        let attempts = Arc::clone(attempts);
+        Box::new(move |_| {
+            let n = attempts.fetch_add(1, Ordering::SeqCst);
+            match fail(n) {
+                Some(e) => Err(e),
+                None => Ok(launched()),
+            }
+        })
+    }
+
+    fn panic_text(r: Result<Output, Box<dyn std::any::Any + Send>>) -> String {
+        let payload = r.expect_err("World::run was expected to panic");
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn world_run_retries_a_busy_first_launch_and_returns_the_second() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let world = World::new().with_launcher(scripted(&attempts, |n| {
+            (n == 0).then(|| io::Error::from_raw_os_error(ETXTBSY))
+        }));
+        let out = world.run(&["any"], None);
+        assert_eq!(out.stdout, b"launched");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "one busy failure, then the retry"
+        );
+    }
+
+    #[test]
+    fn world_run_does_not_retry_an_unrelated_launch_error() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let world = World::new().with_launcher(scripted(&attempts, |_| {
+            Some(io::Error::from_raw_os_error(2)) // ENOENT
+        }));
+        let text = panic_text(catch_unwind(AssertUnwindSafe(|| world.run(&["any"], None))));
+        assert!(
+            text.contains("NotFound"),
+            "the original error surfaces: {text}"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "ENOENT is launched once, never retried"
+        );
+    }
+
+    #[test]
+    fn world_run_gives_up_on_a_launcher_that_stays_busy_and_reports_it() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let world = World::new().with_launcher(scripted(&attempts, |_| {
+            Some(io::Error::from_raw_os_error(ETXTBSY))
+        }));
+        let text = panic_text(catch_unwind(AssertUnwindSafe(|| world.run(&["any"], None))));
+        assert!(
+            text.contains("ExecutableFileBusy"),
+            "the busy error is reported, not hidden: {text}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst) as u32, BUSY_RETRIES + 1);
+    }
 }
