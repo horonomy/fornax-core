@@ -10,11 +10,13 @@ fornax-store = { path = "../fornax-store" }
 fornax-verify = { path = "../fornax-verify" }
 fornax-experiment-runner = { path = "../fornax-experiment-runner" }
 fornax-acquire = { path = "../fornax-acquire" }
+fornax-vcs = { path = "../fornax-vcs" }
 fornax-upload = { path = "../fornax-upload" }
 # The adapter owns interpretation of its retained completion shape; the store
 # supplies transactional source validation without knowing provider formats.
 fornax-adapter-codex = { path = "../fornax-adapter-codex" }
 tokio.workspace = true
+toml_edit = { workspace = true }
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -33,6 +35,8 @@ chrono.workspace = true
 reqwest = { workspace = true, features = ["json", "rustls"] }
 
 [dev-dependencies]
+# FORNX-501: real commits for the attestation tests without a git subprocess.
+gix = { version = "0.90", features = ["max-performance"] }
 base64.workspace = true
 ed25519-dalek.workspace = true
 sqlx.workspace = true

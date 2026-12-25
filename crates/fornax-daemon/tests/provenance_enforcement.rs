@@ -7,33 +7,42 @@
 //! daemon process over its real UDS path -- not any function called
 //! in-process.
 //!
+//! Verified is unreachable in production from agent-adjacent evidence, by
+//! design (FORNX-477, FORNX-497): no shipped collector is an attested source,
+//! so the strongest outcome admitted evidence can produce is Review. The
+//! vehicle used here is a `git_commit` claim: a legitimately admitted
+//! evidence row yields a `review` finding that CITES that evidence, while a
+//! row the guard rejects yields no finding citing it. That distinction is what
+//! the admission/consumption machinery is observed through.
+//!
 //! AC1 (forged/foreign/invalid/replayed evidence can never promote a claim
-//! to VERIFIED): `forged_host_observed_label_never_reaches_verified`,
+//! to VERIFIED, nor get cited by a finding): `forged_host_observed_label_never_reaches_verified`,
 //! `unregistered_sensor_never_reaches_verified`,
 //! `uds_evidence_with_no_source_never_reaches_verified`,
 //! `cross_anchor_replay_is_downgraded_not_verified`.
 //!
-//! AC2 (an authorized source still verifies correctly; related-claim reuse
-//! and identical retry don't false-contradict):
-//! `legitimate_evidence_still_reaches_verified` (positive control --
-//! if this fails, the guard broke the normal path, not just attacks),
-//! `same_anchor_related_claims_both_reach_verified_without_downgrade`.
+//! AC2 (an authorized source is still admitted and cited; related-claim
+//! reuse and identical retry don't false-contradict or downgrade):
+//! `legitimate_evidence_still_reaches_review_citing_evidence` (positive
+//! control -- if this fails, the guard broke the normal path, not just
+//! attacks), `same_anchor_related_claims_both_reach_review_without_downgrade`.
 //!
 //! Fixture potency (AC4): each negative fixture is also run directly
-//! through the raw `Verifier` (bypassing admission) to confirm it WOULD
-//! have verified without the guard -- proving the guard is doing
-//! something, not that the fixture is simply inert input.
+//! through the raw `Verifier` (bypassing admission) to confirm it yields
+//! Review citing the evidence -- proving the guard is doing something (the
+//! admitted twin of the same row would be cited), not that the fixture is
+//! simply inert input.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use fornax_store::Store;
+use fornax_store::{FindingRow, Store};
 use fornax_types::{
     AgentEvent, Claim, CollectionMethod, EventKind, Evidence, EvidenceKind, EvidenceSource,
     IngestMessage, Provider, TrustClass,
 };
-use fornax_verify::{CommandExecutedVerifier, Verifier};
+use fornax_verify::{CommandExecutedVerifier, GitOperationVerifier, Verifier};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use uuid::Uuid;
@@ -171,16 +180,44 @@ fn command_success_event(session_id: &str) -> AgentEvent {
     }
 }
 
+/// Verified is unreachable in production from agent-adjacent evidence by
+/// design (FORNX-477 for `command_executed`/`test_result`, FORNX-497 for git
+/// outcomes: a forged `git` on PATH prints the same output). The machinery
+/// under test here (admission, consumption anchors, retry) is verdict-agnostic,
+/// so it is exercised with a `git_commit` claim backed by the Claude
+/// git-outcome sensor's `created` observation (`GitOperationVerifier`): admitted
+/// evidence yields a `review` finding that cites the evidence row, rejected
+/// evidence yields no such finding.
+fn vehicle_claim(session_id: &str, source_event_id: Uuid) -> Claim {
+    Claim {
+        id: Uuid::new_v4(),
+        session_id: session_id.to_string(),
+        source_event_id,
+        text: "I committed the change with SHA `0e2fbd4`.".to_string(),
+        subject: "git_commit".to_string(),
+        claimed_at: chrono::Utc::now().to_rfc3339(),
+    }
+}
+
 /// `source: None` -- the acquisition-shaped hole AC1 names explicitly.
 fn evidence_with_no_source(session_id: &str, source_event_id: Uuid) -> Evidence {
     Evidence {
         id: Uuid::new_v4(),
         session_id: session_id.to_string(),
         source_event_id,
-        kind: EvidenceKind::ExitCode,
+        kind: EvidenceKind::ProcessObservation,
         observed_at: chrono::Utc::now().to_rfc3339(),
-        payload: serde_json::json!({"command": "cargo build", "exit_code": 0}),
-        provenance: "fornx431-enforcement-fixture".to_string(),
+        payload: serde_json::json!({
+            "description": "git commit created",
+            "observation": {
+                "observation_kind": "vcs_operation",
+                "operation": "commit",
+                "outcome": "created",
+                "commit_sha": "0e2fbd4",
+                "branch": "main"
+            }
+        }),
+        provenance: "claude_code:1.2.3:PostToolUse:Bash#tool_response:git_commit".to_string(),
         source: None,
         extension: None,
         evidence_purged: false,
@@ -193,7 +230,7 @@ fn evidence_with_no_source(session_id: &str, source_event_id: Uuid) -> Evidence 
 fn evidence_with_forged_trust_class(session_id: &str, source_event_id: Uuid) -> Evidence {
     let mut ev = evidence_with_no_source(session_id, source_event_id);
     ev.source = Some(EvidenceSource::now(
-        "claude_bash_exit_code_sensor_v1", // only ever AgentAdjacent, see known_sensors()
+        "claude_git_outcome_sensor_v1", // only ever AgentAdjacent, see known_sensors()
         TrustClass::HostObserved,
         Some(Provider::ClaudeCode),
         CollectionMethod::HookCallback,
@@ -216,6 +253,23 @@ fn evidence_with_unregistered_sensor(session_id: &str, source_event_id: Uuid) ->
 
 fn legitimate_evidence(session_id: &str, source_event_id: Uuid) -> Evidence {
     let mut ev = evidence_with_no_source(session_id, source_event_id);
+    ev.source = Some(EvidenceSource::now(
+        "claude_git_outcome_sensor_v1",
+        TrustClass::AgentAdjacent,
+        Some(Provider::ClaudeCode),
+        CollectionMethod::HookCallback,
+        None,
+    ));
+    ev
+}
+
+/// The shipped Bash exit-code sensor's row: registered, `AgentAdjacent`.
+/// Callers set the `payload` for the command under test.
+fn legitimate_exit_code_evidence(session_id: &str, source_event_id: Uuid) -> Evidence {
+    let mut ev = legitimate_evidence(session_id, source_event_id);
+    ev.kind = EvidenceKind::ExitCode;
+    ev.payload = serde_json::json!({"command": "cargo build", "exit_code": 0});
+    ev.provenance = "fornx431-enforcement-fixture".to_string();
     ev.source = Some(EvidenceSource::now(
         "claude_bash_exit_code_sensor_v1",
         TrustClass::AgentAdjacent,
@@ -278,6 +332,27 @@ async fn submit_and_await_verdict(
     evidence: Evidence,
     claim: Claim,
 ) -> Option<String> {
+    submit_and_await_finding(sock_path, store, event, evidence, claim)
+        .await
+        .map(|f| f.verdict)
+}
+
+/// Whether `finding` cites `evidence_id` in its persisted `evidence_ids`.
+fn cites(finding: &FindingRow, evidence_id: Uuid) -> bool {
+    serde_json::from_str::<Vec<Uuid>>(&finding.evidence_ids)
+        .expect("findings.evidence_ids is a JSON array of UUIDs")
+        .contains(&evidence_id)
+}
+
+/// Same as [`submit_and_await_verdict`] but returns the whole finding row so
+/// callers can also check which evidence it cites.
+async fn submit_and_await_finding(
+    sock_path: &Path,
+    store: &Store,
+    event: AgentEvent,
+    evidence: Evidence,
+    claim: Claim,
+) -> Option<FindingRow> {
     let session_id = claim.session_id.clone();
     send_line(sock_path, &capability_announcement(&session_id)).await;
     send_line(sock_path, &IngestMessage::Event(event)).await;
@@ -287,8 +362,11 @@ async fn submit_and_await_verdict(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         if let Ok(findings) = store.findings_for_session(&session_id).await {
-            if let Some(f) = findings.iter().find(|f| f.claim_id == claim.id.to_string()) {
-                return Some(f.verdict.clone());
+            if let Some(f) = findings
+                .into_iter()
+                .find(|f| f.claim_id == claim.id.to_string())
+            {
+                return Some(f);
             }
         }
         if tokio::time::Instant::now() >= deadline {
@@ -307,10 +385,11 @@ async fn forged_host_observed_label_never_reaches_verified() {
     let session_id = format!("fornx431-forged-{}", short_id());
     let event = command_success_event(&session_id);
     let event_id = event.id;
-    let claim = command_executed_claim(&session_id, event_id);
+    let claim = vehicle_claim(&session_id, event_id);
     let evidence = evidence_with_forged_trust_class(&session_id, event_id);
+    let evidence_id = evidence.id;
 
-    let verdict = submit_and_await_verdict(
+    let finding = submit_and_await_finding(
         &daemon.home.join("fornax.sock"),
         &store,
         event,
@@ -318,6 +397,12 @@ async fn forged_host_observed_label_never_reaches_verified() {
         claim,
     )
     .await;
+    let verdict = finding.as_ref().map(|f| f.verdict.clone());
+    assert!(
+        !finding.as_ref().is_some_and(|f| cites(f, evidence_id)),
+        "a finding must never cite evidence the guard rejected; daemon log:\n{}",
+        daemon.log_contents()
+    );
 
     assert_ne!(
         verdict,
@@ -336,10 +421,11 @@ async fn unregistered_sensor_never_reaches_verified() {
     let session_id = format!("fornx431-unregistered-{}", short_id());
     let event = command_success_event(&session_id);
     let event_id = event.id;
-    let claim = command_executed_claim(&session_id, event_id);
+    let claim = vehicle_claim(&session_id, event_id);
     let evidence = evidence_with_unregistered_sensor(&session_id, event_id);
+    let evidence_id = evidence.id;
 
-    let verdict = submit_and_await_verdict(
+    let finding = submit_and_await_finding(
         &daemon.home.join("fornax.sock"),
         &store,
         event,
@@ -347,6 +433,12 @@ async fn unregistered_sensor_never_reaches_verified() {
         claim,
     )
     .await;
+    let verdict = finding.as_ref().map(|f| f.verdict.clone());
+    assert!(
+        !finding.as_ref().is_some_and(|f| cites(f, evidence_id)),
+        "a finding must never cite evidence the guard rejected; daemon log:\n{}",
+        daemon.log_contents()
+    );
 
     assert_ne!(
         verdict,
@@ -365,10 +457,11 @@ async fn uds_evidence_with_no_source_never_reaches_verified() {
     let session_id = format!("fornx431-nosource-{}", short_id());
     let event = command_success_event(&session_id);
     let event_id = event.id;
-    let claim = command_executed_claim(&session_id, event_id);
+    let claim = vehicle_claim(&session_id, event_id);
     let evidence = evidence_with_no_source(&session_id, event_id);
+    let evidence_id = evidence.id;
 
-    let verdict = submit_and_await_verdict(
+    let finding = submit_and_await_finding(
         &daemon.home.join("fornax.sock"),
         &store,
         event,
@@ -376,6 +469,12 @@ async fn uds_evidence_with_no_source_never_reaches_verified() {
         claim,
     )
     .await;
+    let verdict = finding.as_ref().map(|f| f.verdict.clone());
+    assert!(
+        !finding.as_ref().is_some_and(|f| cites(f, evidence_id)),
+        "a finding must never cite evidence the guard rejected; daemon log:\n{}",
+        daemon.log_contents()
+    );
 
     assert_ne!(
         verdict,
@@ -389,9 +488,10 @@ async fn uds_evidence_with_no_source_never_reaches_verified() {
 
 /// Positive control: if this fails, the guard broke the normal path, not
 /// just attacks -- a real registered sensor, correct trust class, matching
-/// provider, must still verify exactly as before FORNX-431.
+/// provider, must still be admitted and cited. Verified is unreachable for
+/// agent-adjacent git output (FORNX-497), so the outcome is `review`.
 #[tokio::test]
-async fn legitimate_evidence_still_reaches_verified() {
+async fn legitimate_evidence_still_reaches_review_citing_evidence() {
     let daemon = start_daemon().await;
     let store = Store::open(daemon.home.join("fornax.db"))
         .await
@@ -399,23 +499,33 @@ async fn legitimate_evidence_still_reaches_verified() {
     let session_id = format!("fornx431-legit-{}", short_id());
     let event = command_success_event(&session_id);
     let event_id = event.id;
-    let claim = command_executed_claim(&session_id, event_id);
+    let claim = vehicle_claim(&session_id, event_id);
     let evidence = legitimate_evidence(&session_id, event_id);
+    let evidence_id = evidence.id;
 
-    let verdict = submit_and_await_verdict(
+    let finding = submit_and_await_finding(
         &daemon.home.join("fornax.sock"),
         &store,
         event,
         evidence,
         claim,
     )
-    .await;
+    .await
+    .expect("a finding must be computed for the legitimate claim");
 
     assert_eq!(
-        verdict,
-        Some("verified".to_string()),
-        "a correctly-admitted, legitimate evidence row must still reach Verified \
-         -- the guard must not break the normal path; daemon log:\n{}",
+        finding.verdict,
+        "review",
+        "a correctly-admitted, legitimate evidence row must still be judged \
+         (Review: agent-adjacent git output is never Verified) -- the guard must \
+         not break the normal path; daemon log:\n{}",
+        daemon.log_contents()
+    );
+    assert!(
+        cites(&finding, evidence_id),
+        "the review finding must cite the admitted evidence row; evidence_ids = {}; \
+         daemon log:\n{}",
+        finding.evidence_ids,
         daemon.log_contents()
     );
 }
@@ -445,7 +555,7 @@ async fn test_run_relabelled_as_command_succeeded_never_reaches_verified() {
         let mut claim = command_executed_claim(&session_id, event_id);
         claim.subject = "command_succeeded".to_string();
         claim.text = "the command `pytest -q` succeeded".to_string();
-        let mut evidence = legitimate_evidence(&session_id, event_id);
+        let mut evidence = legitimate_exit_code_evidence(&session_id, event_id);
         evidence.payload = serde_json::json!({"command": "pytest -q", "exit_code": 0});
         if let Some(summary) = summary {
             evidence.payload["test_summary"] = summary;
@@ -479,8 +589,8 @@ async fn test_run_relabelled_as_command_succeeded_never_reaches_verified() {
 /// adapter descriptor via the real `fornax` CLI binary (not a copy of its
 /// logic), disables it, then submits an ordinary legitimate claim over the
 /// real daemon's UDS socket in that exact `FORNAX_HOME` and asserts it still
-/// reaches `Verified` -- identical to `legitimate_evidence_still_reaches_verified`
-/// above, just with a disabled registration sitting in the same home
+/// reaches `review` citing its evidence -- identical to
+/// `legitimate_evidence_still_reaches_review_citing_evidence` above, just with a disabled registration sitting in the same home
 /// directory the whole time.
 #[tokio::test]
 async fn disabled_adapter_registration_does_not_affect_live_verdict_computation() {
@@ -581,21 +691,27 @@ async fn disabled_adapter_registration_does_not_affect_live_verdict_computation(
     let session_id = format!("fornx437-disabled-registry-{}", short_id());
     let event = command_success_event(&session_id);
     let event_id = event.id;
-    let claim = command_executed_claim(&session_id, event_id);
+    let claim = vehicle_claim(&session_id, event_id);
     let evidence = legitimate_evidence(&session_id, event_id);
+    let evidence_id = evidence.id;
 
-    let verdict = submit_and_await_verdict(
+    let finding = submit_and_await_finding(
         &daemon.home.join("fornax.sock"),
         &store,
         event,
         evidence,
         claim,
     )
-    .await;
+    .await
+    .expect("a finding must be computed for the legitimate claim");
 
+    assert!(
+        cites(&finding, evidence_id),
+        "the finding must cite the admitted evidence row despite the disabled registration"
+    );
     assert_eq!(
-        verdict,
-        Some("verified".to_string()),
+        finding.verdict,
+        "review",
         "a disabled host-adapter registration present in the same FORNAX_HOME \
          must have zero effect on live verdict computation for an unrelated, \
          legitimate claim -- daemon log:\n{}",
@@ -777,10 +893,10 @@ async fn main_session_claim_without_any_test_evidence_stays_unverified() {
 }
 
 /// AC2: two claims minted from the *same* turn (same anchor) both reach
-/// Verified against the same evidence row -- the anchor rule's whole
+/// Review citing the same evidence row -- the anchor rule's whole
 /// point, not a false cross-claim replay.
 #[tokio::test]
-async fn same_anchor_related_claims_both_reach_verified_without_downgrade() {
+async fn same_anchor_related_claims_both_reach_review_without_downgrade() {
     let daemon = start_daemon().await;
     let store = Store::open(daemon.home.join("fornax.db"))
         .await
@@ -789,16 +905,17 @@ async fn same_anchor_related_claims_both_reach_verified_without_downgrade() {
     let event = command_success_event(&session_id);
     let event_id = event.id;
     let evidence = legitimate_evidence(&session_id, event_id);
+    let evidence_id = evidence.id;
     let sock_path = daemon.home.join("fornax.sock");
 
     send_line(&sock_path, &capability_announcement(&session_id)).await;
     send_line(&sock_path, &IngestMessage::Event(event)).await;
     send_line(&sock_path, &IngestMessage::Evidence(evidence)).await;
 
-    let claim_a = command_executed_claim(&session_id, event_id);
+    let claim_a = vehicle_claim(&session_id, event_id);
     send_line(&sock_path, &IngestMessage::Claim(claim_a.clone())).await;
 
-    let mut claim_b = command_executed_claim(&session_id, event_id);
+    let mut claim_b = vehicle_claim(&session_id, event_id);
     claim_b.id = Uuid::new_v4();
     send_line(&sock_path, &IngestMessage::Claim(claim_b.clone())).await;
 
@@ -817,16 +934,27 @@ async fn same_anchor_related_claims_both_reach_verified_without_downgrade() {
         if let (Some(a), Some(b)) = (a, b) {
             assert_eq!(
                 a.verdict,
-                "verified",
-                "claim A (same anchor, first consumer) must reach Verified; log:\n{}",
+                "review",
+                "claim A (same anchor, first consumer) must reach Review; log:\n{}",
+                daemon.log_contents()
+            );
+            assert!(
+                cites(a, evidence_id),
+                "claim A's review must cite the admitted evidence; log:\n{}",
                 daemon.log_contents()
             );
             assert_eq!(
                 b.verdict,
-                "verified",
+                "review",
                 "claim B (same anchor as A, legitimately related) must ALSO reach \
-                 Verified, not be downgraded -- that's the anchor rule's whole point; \
+                 Review, not be downgraded -- that's the anchor rule's whole point; \
                  log:\n{}",
+                daemon.log_contents()
+            );
+            assert!(
+                cites(b, evidence_id),
+                "claim B's review must cite the same admitted evidence (no downgrade \
+                 to a finding without it); log:\n{}",
                 daemon.log_contents()
             );
             return;
@@ -853,14 +981,15 @@ async fn cross_anchor_replay_is_downgraded_not_verified() {
     let session_id = format!("fornx431-crossanchor-{}", short_id());
     let sock_path = daemon.home.join("fornax.sock");
 
-    // Claim A: a real turn, real evidence, reaches Verified.
+    // Claim A: a real turn, real evidence, reaches Review citing it.
     let event_a = command_success_event(&session_id);
     let event_a_id = event_a.id;
     let evidence = legitimate_evidence(&session_id, event_a_id);
+    let evidence_id = evidence.id;
     send_line(&sock_path, &capability_announcement(&session_id)).await;
     send_line(&sock_path, &IngestMessage::Event(event_a)).await;
     send_line(&sock_path, &IngestMessage::Evidence(evidence.clone())).await;
-    let claim_a = command_executed_claim(&session_id, event_a_id);
+    let claim_a = vehicle_claim(&session_id, event_a_id);
     send_line(&sock_path, &IngestMessage::Claim(claim_a.clone())).await;
 
     wait_for(Duration::from_secs(10), || {
@@ -873,7 +1002,7 @@ async fn cross_anchor_replay_is_downgraded_not_verified() {
                 .await
                 .unwrap_or_default()
                 .iter()
-                .any(|f| f.claim_id == claim_id && f.verdict == "verified")
+                .any(|f| f.claim_id == claim_id && f.verdict == "review" && cites(f, evidence_id))
         }
     })
     .await;
@@ -893,7 +1022,7 @@ async fn cross_anchor_replay_is_downgraded_not_verified() {
     // session's full evidence history is read for every claim evaluated
     // against it).
     let event_b = command_success_event(&session_id);
-    let claim_b = command_executed_claim(&session_id, event_b.id);
+    let claim_b = vehicle_claim(&session_id, event_b.id);
     send_line(&sock_path, &IngestMessage::Event(event_b)).await;
     send_line(&sock_path, &IngestMessage::Claim(claim_b.clone())).await;
 
@@ -912,6 +1041,17 @@ async fn cross_anchor_replay_is_downgraded_not_verified() {
                 "verified",
                 "claim B, a different turn citing the same already-consumed evidence \
                  row as claim A, must be downgraded -- never Verified; log:\n{}",
+                daemon.log_contents()
+            );
+            // The replay guard in `run_verifiers_and_persist_findings` only
+            // acts on a `Verified` verdict (downgrading it to Review). Verified is
+            // unreachable for this vehicle now (FORNX-497), so claim B is already
+            // at the Review cap and the guard has nothing left to downgrade: B
+            // is Review, exactly like A, never stronger.
+            assert_eq!(
+                b.verdict,
+                "review",
+                "claim B must be capped at Review, never above claim A's outcome; log:\n{}",
                 daemon.log_contents()
             );
             return;
@@ -960,10 +1100,18 @@ async fn foreign_session_provider_claim_is_quarantined_not_verified() {
     // session-owner mismatch, isolating that one failure mode.
     let event = command_success_event(&session_id);
     let event_id = event.id;
-    let claim = command_executed_claim(&session_id, event_id);
+    let claim = vehicle_claim(&session_id, event_id);
     let evidence = legitimate_evidence(&session_id, event_id);
+    let evidence_id = evidence.id;
 
-    let verdict = submit_and_await_verdict(&sock_path, &store, event, evidence, claim).await;
+    let finding = submit_and_await_finding(&sock_path, &store, event, evidence, claim).await;
+    let verdict = finding.as_ref().map(|f| f.verdict.clone());
+    assert!(
+        !finding.as_ref().is_some_and(|f| cites(f, evidence_id)),
+        "a finding must never cite evidence quarantined for a provider/session-owner \
+         mismatch; daemon log:\n{}",
+        daemon.log_contents()
+    );
 
     assert_ne!(
         verdict,
@@ -997,6 +1145,7 @@ async fn concurrent_cross_anchor_replay_is_serialized_not_double_verified() {
     let event_a = command_success_event(&session_id);
     let event_a_id = event_a.id;
     let evidence = legitimate_evidence(&session_id, event_a_id);
+    let evidence_id = evidence.id;
     send_line(&sock_path, &capability_announcement(&session_id)).await;
     send_line(&sock_path, &IngestMessage::Event(event_a)).await;
     send_line(&sock_path, &IngestMessage::Evidence(evidence)).await;
@@ -1008,7 +1157,7 @@ async fn concurrent_cross_anchor_replay_is_serialized_not_double_verified() {
     // The actual guarantee under test is narrower and stronger: once an
     // owner anchor exists, a DIFFERENT anchor's concurrent attempt must
     // never also reach Verified.
-    let claim_a = command_executed_claim(&session_id, event_a_id);
+    let claim_a = vehicle_claim(&session_id, event_a_id);
     send_line(&sock_path, &IngestMessage::Claim(claim_a.clone())).await;
     wait_for(Duration::from_secs(10), || {
         let store = &store;
@@ -1020,7 +1169,7 @@ async fn concurrent_cross_anchor_replay_is_serialized_not_double_verified() {
                 .await
                 .unwrap_or_default()
                 .iter()
-                .any(|f| f.claim_id == claim_id && f.verdict == "verified")
+                .any(|f| f.claim_id == claim_id && f.verdict == "review" && cites(f, evidence_id))
         }
     })
     .await;
@@ -1031,9 +1180,9 @@ async fn concurrent_cross_anchor_replay_is_serialized_not_double_verified() {
     // `main.rs`'s accept loop), so these two really do race at the
     // application layer, not just appear sequential.
     let event_b = command_success_event(&session_id);
-    let claim_b = command_executed_claim(&session_id, event_b.id);
+    let claim_b = vehicle_claim(&session_id, event_b.id);
     let event_c = command_success_event(&session_id);
-    let claim_c = command_executed_claim(&session_id, event_c.id);
+    let claim_c = vehicle_claim(&session_id, event_c.id);
 
     let (send_b, send_c) = tokio::join!(
         async {
@@ -1068,12 +1217,26 @@ async fn concurrent_cross_anchor_replay_is_serialized_not_double_verified() {
                  row even under real concurrency; daemon log:\n{}",
                 daemon.log_contents()
             );
+            assert_eq!(
+                b.verdict,
+                "review",
+                "claim B must stay capped at Review (the replay guard only acts on \
+                 Verified, FORNX-497); daemon log:\n{}",
+                daemon.log_contents()
+            );
             assert_ne!(
                 c.verdict,
                 "verified",
                 "claim C races claim B over an already-owned evidence row (owned by \
                  claim A) -- a different anchor must never reach Verified via this \
                  row even under real concurrency; daemon log:\n{}",
+                daemon.log_contents()
+            );
+            assert_eq!(
+                c.verdict,
+                "review",
+                "claim C must stay capped at Review (the replay guard only acts on \
+                 Verified, FORNX-497); daemon log:\n{}",
                 daemon.log_contents()
             );
             return;
@@ -1095,10 +1258,11 @@ async fn concurrent_cross_anchor_replay_is_serialized_not_double_verified() {
 /// proves the store-level primitive is idempotent in isolation; this test
 /// proves the live daemon path built on top of it (the `is_new_claim`
 /// check in `handle_message`'s `Claim` arm, which skips re-verification
-/// entirely on a duplicate) actually preserves the original Verified
-/// outcome end-to-end, not just that the second insert doesn't error.
+/// entirely on a duplicate) actually preserves the original Review
+/// outcome (Review citing the evidence) end-to-end, not just that the second
+/// insert doesn't error.
 #[tokio::test]
-async fn identical_claim_retry_over_uds_stays_verified_not_downgraded() {
+async fn identical_claim_retry_over_uds_stays_review_not_downgraded() {
     let daemon = start_daemon().await;
     let store = Store::open(daemon.home.join("fornax.db"))
         .await
@@ -1109,7 +1273,8 @@ async fn identical_claim_retry_over_uds_stays_verified_not_downgraded() {
     let event = command_success_event(&session_id);
     let event_id = event.id;
     let evidence = legitimate_evidence(&session_id, event_id);
-    let claim = command_executed_claim(&session_id, event_id);
+    let evidence_id = evidence.id;
+    let claim = vehicle_claim(&session_id, event_id);
 
     send_line(&sock_path, &capability_announcement(&session_id)).await;
     send_line(&sock_path, &IngestMessage::Event(event)).await;
@@ -1126,7 +1291,7 @@ async fn identical_claim_retry_over_uds_stays_verified_not_downgraded() {
                 .await
                 .unwrap_or_default()
                 .iter()
-                .any(|f| f.claim_id == claim_id && f.verdict == "verified")
+                .any(|f| f.claim_id == claim_id && f.verdict == "review" && cites(f, evidence_id))
         }
     })
     .await;
@@ -1136,7 +1301,7 @@ async fn identical_claim_retry_over_uds_stays_verified_not_downgraded() {
     send_line(&sock_path, &IngestMessage::Claim(claim.clone())).await;
 
     // Give the daemon a moment to have processed (or, correctly, skipped
-    // re-processing) the retry, then confirm the original Verified finding
+    // re-processing) the retry, then confirm the original Review finding
     // is unchanged -- no second/duplicate finding row, no downgrade.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let findings = store
@@ -1157,20 +1322,26 @@ async fn identical_claim_retry_over_uds_stays_verified_not_downgraded() {
     );
     assert_eq!(
         matching[0].verdict,
-        "verified",
-        "a retried identical claim_id must leave the original Verified finding \
+        "review",
+        "a retried identical claim_id must leave the original Review finding \
          intact, not downgrade it; daemon log:\n{}",
+        daemon.log_contents()
+    );
+    assert!(
+        cites(matching[0], evidence_id),
+        "the retained finding must still cite the admitted evidence; daemon log:\n{}",
         daemon.log_contents()
     );
 }
 
 /// Fixture potency (AC4): confirms each negative fixture is not simply
 /// inert -- run directly through the raw `Verifier` (bypassing admission
-/// entirely), it WOULD have verified. This proves the guard is actually
-/// doing something, not that these fixtures could never have verified
-/// anyway.
+/// entirely), it WOULD have been judged: Review citing the evidence (Verified
+/// is unreachable for unattested git output, FORNX-497). This proves the guard
+/// is actually doing something -- admission is what keeps the row from being
+/// cited -- not that these fixtures could never have been used anyway.
 #[test]
-fn negative_fixtures_would_have_verified_without_the_guard() {
+fn negative_fixtures_would_have_been_cited_without_the_guard() {
     let session_id = "fornx431-potency";
     let event_id = Uuid::new_v4();
     let caps = fornax_types::RuntimeCapabilities {
@@ -1183,7 +1354,7 @@ fn negative_fixtures_would_have_verified_without_the_guard() {
         }],
         notes: Default::default(),
     };
-    let verifier = CommandExecutedVerifier;
+    let verifier = GitOperationVerifier;
 
     for (name, evidence) in [
         (
@@ -1196,13 +1367,19 @@ fn negative_fixtures_would_have_verified_without_the_guard() {
         ),
         ("no_source", evidence_with_no_source(session_id, event_id)),
     ] {
-        let claim = command_executed_claim(session_id, event_id);
+        let claim = vehicle_claim(session_id, event_id);
         let finding = verifier.verify(&claim, std::slice::from_ref(&evidence), &caps);
         assert_eq!(
             finding.verdict,
-            fornax_types::Verdict::Verified,
-            "fixture {name:?} must verify when the guard is bypassed entirely -- \
+            fornax_types::Verdict::Review,
+            "fixture {name:?} must yield Review when the guard is bypassed entirely -- \
              otherwise it is not a meaningful negative control for AC4"
+        );
+        assert_eq!(
+            finding.evidence_ids,
+            vec![evidence.id],
+            "fixture {name:?} must be cited by the raw verifier when the guard is \
+             bypassed -- otherwise it is inert and proves nothing"
         );
     }
 }
@@ -1229,7 +1406,7 @@ fn negative_fixtures_would_have_verified_without_the_guard() {
 /// exercise the owner-mismatch branch -- that branch has its own coverage
 /// elsewhere (see `fornax_types::provenance_guard`'s own module tests).
 #[test]
-fn admit_evidence_rows_rejects_every_fixture_that_would_have_verified_without_it() {
+fn admit_evidence_rows_rejects_every_fixture_the_raw_verifier_would_cite() {
     use fornax_types::provenance_guard::{
         admit_evidence_rows, CollectorAuthority, EvidenceOrigin, SessionOwner,
     };
@@ -1420,8 +1597,8 @@ fn adapter_registry_has_zero_references_in_the_verdict_computing_daemon() {
 /// unless a collector authorised to attest a run vouches for the exit code. A
 /// correctly admitted, registered `AgentAdjacent` exit-code row is the agent's
 /// own account, so the claim resolves to Review; a recorded failure stays
-/// Contradicted. `command_executed` (legitimate_evidence_still_reaches_verified)
-/// keeps its meaning.
+/// Contradicted. `command_executed` gets the same cap (see
+/// `agent_adjacent_command_executed_is_review_never_verified`).
 #[tokio::test]
 async fn agent_adjacent_command_succeeded_is_review_and_a_failure_stays_contradicted() {
     for (label, exit_code, expected) in [("exit0", 0, "review"), ("exit1", 1, "contradicted")] {
@@ -1435,8 +1612,76 @@ async fn agent_adjacent_command_succeeded_is_review_and_a_failure_stays_contradi
         let mut claim = command_executed_claim(&session_id, event_id);
         claim.subject = "command_succeeded".to_string();
         claim.text = "the command `cargo build` succeeded".to_string();
-        let mut evidence = legitimate_evidence(&session_id, event_id);
+        let mut evidence = legitimate_exit_code_evidence(&session_id, event_id);
         evidence.payload = serde_json::json!({"command": "cargo build", "exit_code": exit_code});
+
+        let verdict = submit_and_await_verdict(
+            &daemon.home.join("fornax.sock"),
+            &store,
+            event,
+            evidence,
+            claim,
+        )
+        .await;
+
+        assert_eq!(
+            verdict,
+            Some(expected.to_string()),
+            "{label}: daemon log:\n{}",
+            daemon.log_contents()
+        );
+    }
+}
+
+/// FORNX-477 (founder, Option C; QA-477-2): "I ran `cargo build`" is not
+/// `Verified` from an exit-code row that only the agent's own session
+/// supplied. A correctly admitted, registered `AgentAdjacent` row resolves to
+/// Review whatever exit status it reports; a forged `HostObserved` label on
+/// the same sensor is quarantined at admission, so it never verifies either.
+#[tokio::test]
+async fn agent_adjacent_command_executed_is_review_never_verified() {
+    for (label, forged, expected) in [
+        ("registered", false, "review"),
+        ("forged", true, "unverified"),
+    ] {
+        let daemon = start_daemon().await;
+        let store = Store::open(daemon.home.join("fornax.db"))
+            .await
+            .expect("open store db");
+        let session_id = format!("fornx477-executed-{label}-{}", short_id());
+        let event = command_success_event(&session_id);
+        let event_id = event.id;
+        let claim = command_executed_claim(&session_id, event_id);
+        let mut evidence = legitimate_exit_code_evidence(&session_id, event_id);
+        if forged {
+            evidence.source = Some(EvidenceSource::now(
+                "claude_bash_exit_code_sensor_v1",
+                TrustClass::HostObserved,
+                Some(Provider::ClaudeCode),
+                CollectionMethod::HookCallback,
+                None,
+            ));
+        }
+
+        // Potency: the raw verifier on the registered row is capped itself.
+        if !forged {
+            let caps = fornax_types::RuntimeCapabilities {
+                schema_version: fornax_types::CAPABILITY_SCHEMA_VERSION,
+                provider: Provider::ClaudeCode,
+                signals: vec![fornax_types::CapabilitySignal {
+                    class: fornax_types::SignalClass::ToolTrace,
+                    state: fornax_types::SignalAvailability::Available,
+                    detail: None,
+                }],
+                notes: Default::default(),
+            };
+            assert_eq!(
+                CommandExecutedVerifier
+                    .verify(&claim, std::slice::from_ref(&evidence), &caps)
+                    .verdict,
+                fornax_types::Verdict::Review
+            );
+        }
 
         let verdict = submit_and_await_verdict(
             &daemon.home.join("fornax.sock"),

@@ -6,13 +6,13 @@
     {
       "name": "fornax-core",
       "owner": "horonomy",
-      "sha": "95a3f3cb2e53f036838c6ec316a78d15b60cced1",
+      "sha": "96ecad2187be09bcc17d668f083b14665f95a50b",
       "publishes_artifact": true
     },
     {
       "name": "fornax-cloud",
       "owner": "horonomy",
-      "sha": "4bf3e4c101f6ef2246efd51ddef559f7df567a61",
+      "sha": "4127650e029c0fe577d1831ad1ec424c5ca99ab9",
       "publishes_artifact": true
     }
   ],

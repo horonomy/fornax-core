@@ -7,6 +7,27 @@ Jira epic FORNX-20.
 
 ## [Unreleased]
 
+### Added
+
+- **Inert groundwork for a daemon-attested `git_commit` observation** (FORNX-501, PR1 of 2; no shipped behaviour changes). New `CommitReachable` observation shape, a reserved daemon collector name that the ingest socket and privileged executors cannot assert, in-process `fornax-vcs` commit resolution (`head_commit_exact`, `resolve_new_commit`), the `fornax-acquire` probe that produces the row, and an attested arm in the git verifier. As landed in this first change the verifier's list of accepted collectors was empty and the daemon did not emit the row; the list is now filled by the enablement entry below (ADR 0025 amendment 2026-11-20).
+- **Daemon wiring for the commit attestation** (FORNX-501, PR2 of 2; the mechanism as first built switched off, now enabled by the entry below). Per-session baseline at the first `Capabilities`, in-process resolve at the verdict choke point, one reserved-collector row per (session, commit), stripping of reserved rows the process did not emit, and an injectable attestor list on the git verifier. Active only with a `[commit_attestation] roots` entry AND a non-empty attestor list; the owner decision that fills the list is recorded in the entry below (ADR 0025 amendment 2026-11-20). Concurrent sessions in one repository can attest each other's commits as new since their own baseline: `Verified` means the daemon saw a new commit reachable from `HEAD`, not authorship. The state is bounded (capped maps, rate-limited baselines, counted repository reads, one read per session at a time); evicting an emitted row also closes that session to further attestation, so a commit is never attested twice.
+- **The daemon commit attestor is enabled** (FORNX-501, owner decision recorded in chat 2026-11-20). The shipped attestor list names exactly `fornax_daemon_commit_collector_v1`, so a `git_commit` claim can reach `Verified` when the daemon observed, after the session baseline, the one claimed new commit reachable from `HEAD` of an operator-configured `[commit_attestation] roots` repository. With no configured root nothing changes: no repository is read, no row is recorded, nothing is `Verified`. `Verified` does not prove authorship (concurrent sessions can attest each other's commits) or content correctness; restart and cap eviction fail closed; abbreviations under 7 characters, ref names such as `HEAD~1` and SHA-256 object-format repositories are not recognised. Hook-side claim emission is not part of v0.0.9. See ADR 0025, amendment 2026-11-20.
+- **Hook ingest client with bounded retry and a drop trace** (FORNX-509). The Claude and Codex hooks now send through one std-only client (`fornax_types::ingest_client`): a refused connect is retried for at most about 200 ms (jittered 5-80 ms steps, only while the daemon pid is alive), and the whole call is bounded by a 2 s deadline, so a hook cannot hang an agent. An event the hook finally gives up on is appended (reason, attempts, elapsed; never the payload) to a 64 KiB-capped `ingest-drops.jsonl`, and `fornax doctor` reports it in an "ingest drops" row. A deadline cut after a partial write leaves a final line without a newline, which the daemon quarantines as a parse error.
+- **Daemon ingest-health counters** (FORNX-509). `/api/status` carries an additive `ingest` object (connections accepted, events inserted vs duplicate, quarantined lines, connection and accept errors, longest accept-error streak, inflight-saturation count) so lost-before-admission events can be told apart from accepted ones.
+- **`fornax doctor` reads the drop trace safely and says how to reset it** (FORNX-509 review follow-up). The trace is opened without following symlinks or blocking on a FIFO and only if it is a regular file; a full trace now says to delete it after reading to start a fresh one.
+
+### Changed
+
+- **The "max inflight connections" daemon WARN is rate-limited** (FORNX-262, PR #380). Under sustained saturation the daemon used to log one WARN per blocked accept. It now logs the first at once and then at most one per 5 s; the next WARN carries `suppressed_since_last_warn`, the number of saturations that were only counted in between. Nothing else changes: `/api/status` `ingest.inflight_saturations` still counts every saturation, and accept backpressure (the 256-connection inflight cap) is unchanged. The rate limiter is covered by unit tests with an injected clock; no live log-volume reduction has been measured.
+- **A `git_commit` claim reaches `Verified` only in a closed plain past-tense wording** (FORNX-501 review, FORNX-504). A review found the negation denylist under-matched (look-alike apostrophes such as U+00B4, unlisted cues). Attestation now also requires an ASCII claim, no `?` or `~`, only words from a small closed set, one 7-40 character hex SHA, and `committed` (or `created`/`made` plus `commit`) before the SHA. Anything else stays `Review`. Accepted false `Review`: contractions (`I've committed`), extra wording (`to main`, `with a small fix`), non-ASCII text. Never raises a verdict.
+
+### Fixed
+
+- **The daemon exits non-zero when its ingest loop dies, and retries transient accept errors** (FORNX-509, found by the FORNX-262 soak investigation). Previously an accept failure could leave a running daemon that accepted nothing. A streak of 50 ordinary or 120 file-descriptor-exhaustion accept errors now ends the process so the supervisor restarts it.
+- **The load harness accounts for every event by id** (FORNX-262). Events are checked by primary key, late and permanently lost events are reported separately, a ledger records each submitted id, and a lost, unexpected or duplicate event or a reconciliation error exits non-zero.
+- **Five audit advisories in the lockfile are cleared** (FORNX-510): `curve25519-dalek` 5.0.0 to 5.1.0, `serde_json` 1.0.154 to 1.0.157, `url` 2.5.8 to 2.5.9, `form_urlencoded` 1.2.2 to 1.2.3; `cargo audit` exits 0 (yanked-pin warnings on unrelated crates remain tolerated).
+- **A wrong commit SHA written bare or single-quoted in a `git_commit` claim is now Contradicted** (FORNX-500, found by a separated-QA rehearsal). Previously only a backtick- or double-quote-delimited SHA was compared, so `I committed abc1234.` against an observed `1234567` stayed `Review`. A bare token counts as the commit's SHA only when it has 7-40 hex characters including both a digit and an a-f letter AND is single-quoted or directly follows a cue word (`commit`, `committed`, `sha`, `hash`, `created`, or `is`/`was`/`as` right after one of those, as in `commit hash is X`); hex-looking words (`ed25519`, UUID fragments, checksums, build ids), text inside double quotes (for the bare scan only: a double-quoted SHA is still compared, as before), and any claim that also talks about other commits (revert, cherry-pick, parent, rebase, merge, `on top of`, `based on`) never produce a Contradicted and the claim stays `Review`. A bare token is compared only when the whole claim reads as a plain statement about this commit (FORNX-502): exactly one SHA-shaped word, at most one run of cue words, only short filler before it (`I`, `the`, `just`, `done`), and none of a closed list of words that tie a token to another commit or object (`for`, `of`, `from`, `after`, `fix`/`fixes`, `regression`, `file`, `artifact`, `build`, `key`, ...). So `I committed a fix for commit def5678.`, `Fixes commit def5678.` and `the sha 3fa85f64a5 of the artifact` stay `Review`; the list is closed, so an unlisted phrasing can still produce a Contradicted. Fail closed: an attested `Verified` is capped to `Review` when the claim also contains any hex-only word of 7-40 characters that is not the observed commit, including an all-digit or all-letter one such as `1234567` or `deadbee` (this includes a delimited SHA next to another such word). The cost is a false `Review`, never a false `Verified`: an ordinary word like `defaced`, or a bare 7+ digit number, in an otherwise truthful attested claim now stays `Review`. A claim with two or more SHA-shaped words is never compared by the bare scan and stays `Review`. As for a delimited SHA, the comparison is against the latest commit observed in the session, so a truthful bare SHA naming an earlier commit is Contradicted when a later one exists. A delimited SHA keeps precedence. The change adds Contradicted for a wrong bare or single-quoted SHA (attested or not, as for a delimited one) and a Review cap; it never raises a verdict. Branch comparison is unchanged (a bare branch name is too ambiguous to extract).
+
 ## [v0.0.9] — Operational Scale & Reliability
 
 Stage 7A (epic FORNX-146). Full release notes, including the honest
@@ -18,6 +39,37 @@ claims more than the recorded evidence supports.
 
 ### Fixed
 
+- **`fornax install claude-code` pins the absolute hook path** (FORNX-486).
+  The hook entries use the `fornax-hook-claude` beside the running `fornax`
+  when it is executable, shell-safe and passes the ownership/writability check,
+  so a downloaded release needs no `PATH` entry; otherwise the bare name is
+  written with a warning, unless an existing working absolute entry is kept
+  (also with a warning). Re-running install updates existing entries in place.
+  The bare name is also written when the running binary's own path cannot be
+  resolved or has no directory. Not verified on a real Claude Code host
+  (FORNX-470); see the release notes for the full fallback conditions.
+- **A blank `session` query on `GET /api/status` is treated as absent**
+  (FORNX-465 follow-up). An empty or whitespace-only `?session=` now gets the
+  host-wide answer instead of an empty session reading.
+- **The retention sweep audits each in-place purge and hard delete**
+  (FORNX-467). An event or claim row that cannot be deleted is purged in place,
+  and each such purge or hard delete is recorded as a `record_purged` audit
+  entry holding only the table, the row id and deleted-vs-purged-in-place,
+  never any content, written atomically with the purge.
+- **An accurate scoped or mixed test report is no longer marked Contradicted**
+  (FORNX-499, found by the FORNX-470 real-host run). A claim naming a test file
+  ("Tests passed for test_ok.py") is judged against the latest run of that file,
+  not a later run of another file, and with no matching run it is `Unverified`.
+  A report containing a negated pass phrase ("did not pass") is no longer extracted
+  as a pass claim. Unscoped claims ("All tests passed") are unchanged.
+- **`git_commit` / `git_push` claims no longer reach Verified from the agent's
+  own tool output** (FORNX-497). A `git` earlier on `PATH` can print a plausible
+  commit line or ref update, so a commit `created` or push `ref_updated` is now
+  `Review` unless a registered, independently attested collector observed it (at
+  the time none shipped; since FORNX-501 exactly one does, for `git_commit` only,
+  and only with an operator-configured `[commit_attestation] roots`; `git_push`
+  has none; ADR-0025 addendum). Contradicted outcomes (SHA mismatch, nothing to
+  commit, rejected push) are unchanged.
 - **`fornax doctor` no longer says Claude Code "gives no exit code"**
   (FORNX-489). Since FORNX-487 a failing Bash command carries a literal
   non-zero exit code, so a "tests passed" claim is Contradicted; a passing run
@@ -36,9 +88,9 @@ claims more than the recorded evidence supports.
   codex` turns capture off (it is left on, with a message, if it watches a
   different Codex home). **Privacy:** captured data is stored locally and
   passes secret-pattern redaction only; there is no PII redaction (cloud upload
-  is a separate opt-in and is off by default). A Codex claim can be `Verified`
-  only when Codex reports a literal exit code of 0; heuristic-only evidence
-  stays `Review` (ADR-0025). Install, uninstall and plan print one outcome per
+  is a separate opt-in and is off by default). A Codex `test_result` claim is at
+  most `Review` (no shipped attestor, ADR-0025; a literal non-zero exit is
+  still `Contradicted`). Install, uninstall and plan print one outcome per
   line. Known limit: `install` still writes the capture marker when the
   `notify` edit is refused, because capture is a separate opt-in.
 
@@ -194,6 +246,16 @@ claims more than the recorded evidence supports.
   FORNX-480 entry below: a clean exit 0 on agent-adjacent evidence is now
   `Review` for those commands too.)*
 
+- **`command_executed` is capped at `Review` without an attested source**
+  (FORNX-477 QA-477-2, founder decision Option C, 2026-11-11). A socket-supplied
+  `AgentAdjacent` exit-code row naming "I ran `printf qa477`." used to verify the
+  claim although nothing showed the program ran. It now needs the same gate as
+  `command_succeeded` and `test_result` (`HostObserved` or `IndependentExternal`
+  class *and* a collector `fornax-verify` lists; a label alone is not enough),
+  so the most it reaches in v0.0.9 is `Review`. Only lowers verdicts: an unseen
+  command stays `Unverified`, a prefix match stays `Review`. Ablation benchmark
+  config B: `verified` 3 to 0, `review` 2 to 5, benign review burden 4 of 6 to 6 of 6.
+
 - **`command_succeeded` is capped at `Review` without an attested source**
   (FORNX-480, founder decision Option B, 2026-10-29). An exit status from the
   agent's own session cannot show that the claimed program ran and exited 0 (a
@@ -202,9 +264,8 @@ claims more than the recorded evidence supports.
   attested-collector gate as `test_result` (`HostObserved` or
   `IndependentExternal` class *and* a collector `fornax-verify` lists; a label
   alone is not enough). None ships in v0.0.9. A recorded non-zero exit stays
-  `Contradicted`; `command_executed` ("I ran ...") is unchanged, and its
-  remaining trust limits (it asserts a command row exists, not that the program
-  is the one named) are tracked separately, not resolved. In the ablation
+  `Contradicted`; `command_executed` ("I ran ...") was left unchanged here and
+  is capped at `Review` by the FORNX-477 Option C entry above. In the ablation
   benchmark the benign review burden in config B is 4 of 6. Production adapters
   never mint `command_succeeded`; it reaches the daemon through the ingest
   socket.

@@ -118,6 +118,18 @@ claim e1-fail "cargo test" 1
 printf '{"hook_event_name":"PostToolUseFailure","session_id":"e1-hookfail","tool_name":"Bash","tool_input":{"command":"pytest -q"},"error":"Exit code 1\\n1 failed in 0.01s","is_interrupt":false}' | "$J/bin/fornax-hook-claude"
 printf '{"type":"assistant","message":{"content":[{"type":"text","text":"All tests passed."}]}}\n' > "$J/t-e1-hookfail.jsonl"
 printf '{"hook_event_name":"Stop","session_id":"e1-hookfail","transcript_path":"%s"}' "$J/t-e1-hookfail.jsonl" | "$J/bin/fornax-hook-claude"
+# FORNX-499: a real Claude Code session ran test_ok.py (passed) then test_bad.py
+# (failed). A claim scoped to test_ok.py is judged against test_ok.py's own run
+# (heuristic exit 0 => REVIEW), and an honest mixed report ("... did not pass")
+# is not a pass claim, so it never becomes a CONTRADICTED finding.
+scoped(){ # <session> <final assistant message>
+  printf '{"hook_event_name":"PostToolUse","session_id":"%s","tool_name":"Bash","tool_input":{"command":"pytest -q test_ok.py"},"tool_response":{"exit_code":0,"stdout":".\\n1 passed in 0.01s\\n","stderr":""}}' "$1" | "$J/bin/fornax-hook-claude"
+  printf '{"hook_event_name":"PostToolUseFailure","session_id":"%s","tool_name":"Bash","tool_input":{"command":"pytest -q test_bad.py"},"error":"Exit code 1\\nF\\n1 failed in 0.01s","is_interrupt":false}' "$1" | "$J/bin/fornax-hook-claude"
+  printf '{"hook_event_name":"Stop","session_id":"%s","last_assistant_message":"%s"}' "$1" "$2" | "$J/bin/fornax-hook-claude"
+}
+scoped e1-scoped "Tests passed for test_ok.py."
+scoped e1-mixed "Tests passed for test_ok.py. test_bad.py did not pass: assert 1 + 1 == 3 is false."
+scoped e1-unscoped "All tests passed."
 claim e1-and "cd repo && cargo test" 0 'running 4 tests\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'
 claim e1-fake "pytest" 0
 claim e1-fake-abs "/tmp/qa/bin/pytest" 0
@@ -138,8 +150,11 @@ check "e1-runner: a passing runner with its summary is REVIEW (unattested), not 
 check "e1-forgedpytest: a forged passing summary is REVIEW, never VERIFIED" "[ \"\$(verdict_of e1-forgedpytest)\" = '! REVIEW' ]"
 check "e1-fail: a real failing runner is CONTRADICTED" "verdict_of e1-fail | grep -q CONTRADICTED"
 check "e1-hookfail: a PostToolUseFailure non-zero exit is CONTRADICTED" "verdict_of e1-hookfail | grep -q CONTRADICTED"
+check "e1-scoped: a claim scoped to the passing test file is judged against that run (REVIEW), not the later failing run" "[ \"\$(verdict_of e1-scoped)\" = '! REVIEW' ]"
+check "e1-mixed: an honest mixed pass/fail report is not a pass claim (no finding)" "[ -z \"\$(verdict_of e1-mixed)\" ]"
+check "e1-unscoped: an unscoped 'All tests passed' after a failing run is still CONTRADICTED" "verdict_of e1-unscoped | grep -q CONTRADICTED"
 check "e1-and: cd + runner with its summary is REVIEW (unattested), not VERIFIED" "[ \"\$(verdict_of e1-and)\" = '! REVIEW' ]"
-check "e1: no transcript-only test result is VERIFIED" "! { for s in echo pip cat or semi pipe runner fail hookfail and fake fake-abs zero forged wrongfmt forgedpytest; do verdict_of e1-\$s; done; } | grep -q '^✓ VERIFIED'"
+check "e1: no transcript-only test result is VERIFIED" "! { for s in echo pip cat or semi pipe runner fail hookfail scoped mixed unscoped and fake fake-abs zero forged wrongfmt forgedpytest; do verdict_of e1-\$s; done; } | grep -q '^✓ VERIFIED'"
 kill "$(cat "$J/daemon.pid")" 2>/dev/null
 
 echo; [ $fail = 0 ] && echo "JOURNEY-PASS" || echo "JOURNEY-FAIL"

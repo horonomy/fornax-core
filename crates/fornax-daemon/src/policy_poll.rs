@@ -1164,6 +1164,7 @@ mod tests {
             turn_advanced: Arc::new(tokio::sync::Notify::new()),
             next_ticket: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             inflight: Arc::new(tokio::sync::Semaphore::new(256)),
+            ingest: Arc::new(crate::IngestCounters::new()),
             pending_handoff: Arc::new(std::sync::Mutex::new(Default::default())),
             home_id: Arc::from(format!("test-home-{}", uuid::Uuid::new_v4()).as_str()),
             trust: Arc::new(trust),
@@ -1173,6 +1174,7 @@ mod tests {
             )),
             sensor_disable: Arc::new(fornax_types::SensorDisableConfig::empty()),
             acquisition_roots: Arc::new(fornax_acquire::AcquisitionRoots::default()),
+            commit_attestation: Arc::new(crate::commit_attestation::CommitAttestation::disabled()),
         };
         TestFixture { state, dir }
     }

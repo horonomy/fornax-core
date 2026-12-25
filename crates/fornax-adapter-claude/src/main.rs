@@ -24,17 +24,6 @@
 use fornax_adapter_claude::ClaudeAdapter;
 use fornax_types::{AgentAdapter, NormalizationOutcome};
 use std::io::Read;
-use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
-
-fn sock_path() -> std::path::PathBuf {
-    let home = std::env::var("FORNAX_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".fornax")
-        });
-    home.join("fornax.sock")
-}
 
 #[tokio::main]
 async fn main() {
@@ -65,13 +54,13 @@ async fn main() {
     }
 
     // Best-effort: a daemon that isn't running must never block/fail the
-    // agent's own turn. Fire-and-forget, swallow connection errors.
-    if let Ok(mut stream) = UnixStream::connect(sock_path()).await {
-        for msg in messages {
-            if let Ok(mut line) = serde_json::to_string(&msg) {
-                line.push('\n');
-                let _ = stream.write_all(line.as_bytes()).await;
-            }
-        }
-    }
+    // agent's own turn. FORNX-509: a full listen backlog is retried for at most
+    // 200 ms and the whole send is capped at 2 s; an event lost while the daemon
+    // was running leaves a trace in `$FORNAX_HOME/ingest-drops.jsonl`
+    // (`fornax doctor` reports it). See `fornax_types::ingest_client`.
+    let lines: Vec<String> = messages
+        .iter()
+        .filter_map(|msg| serde_json::to_string(msg).ok())
+        .collect();
+    fornax_types::ingest_client::send_lines("fornax-hook-claude", &lines);
 }
