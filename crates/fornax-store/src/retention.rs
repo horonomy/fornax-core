@@ -2456,7 +2456,7 @@ mod tests {
             !payloads.contains(CANARY),
             "raw claim text in audit: {payloads}"
         );
-        std::fs::remove_file(&path).ok();
+        // The unique database under the temp dir is deliberately left in place for inspection.
     }
 
     /// FORNX-467 follow-up: purge and audit are atomic -- if the audit append
