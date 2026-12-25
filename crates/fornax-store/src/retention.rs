@@ -599,10 +599,13 @@ impl Store {
     /// still find and process it; this is what keeps the sweep correct
     /// without a single giant "find every expired row" query. An expired
     /// row is dispatched by `record_table`: `"evidence"` is soft-purged via
-    /// [`Store::purge_evidence_payload`]; `"agent_events"`/`"claims"`/
-    /// `"findings"` are hard-deleted (matching
-    /// [`Store::delete_records_for_tenant`]'s own per-table match arms);
-    /// any other table is left alone. Either way, an EXPIRED row's lineage
+    /// [`Store::purge_evidence_payload`]; `"agent_events"`/`"claims"` are
+    /// hard-deleted, or purged in place when a surviving row references them
+    /// (FORNX-467); `"findings"`, `"corpus_candidates"`, the `adjudication_*`
+    /// tables, `"acquisition_log"`, `"review_feedback"`, `"ingest_quarantine"`
+    /// and `"evidence_consumption"` are hard-deleted; a row of any other table
+    /// only loses its lineage tag. Only evidence and `agent_events`/`claims`
+    /// rows produce an audit event. Either way, an EXPIRED row's lineage
     /// tag is always removed, its purpose (find this record when its
     /// window elapses) having been fulfilled.
     ///
@@ -854,8 +857,13 @@ impl Store {
             .await?;
         }
 
-        // FORNX-319/FORNX-315/FORNX-467: every purge emits an AuditEvent,
-        // appended on `tx` before the commit so purge and audit are atomic.
+        // FORNX-319/FORNX-315/FORNX-467: an evidence purge and an
+        // `agent_events`/`claims` hard delete or in-place purge each emit an
+        // AuditEvent, appended on `tx` before the commit so purge and audit
+        // are atomic. The other swept classes (findings, corpus_candidates,
+        // adjudication_*, acquisition_log, review_feedback, ingest_quarantine,
+        // evidence_consumption) are hard-deleted WITHOUT an audit event; that
+        // coverage is an open owner decision (FORNX-486), not a guarantee.
         // Payloads carry only ids and the disposition; attributes are
         // redacted exactly as `Store::append_audit_event` does.
         let mut audit_events: Vec<AuditEvent> = purged_evidence_ids
