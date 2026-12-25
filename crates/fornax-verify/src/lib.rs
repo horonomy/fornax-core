@@ -5337,6 +5337,66 @@ mod git_operation_verifier_tests {
         }
     }
 
+    /// FORNX-504 (#361 review Low): the `created`/`made` + optional single article
+    /// branch of the plain past-tense shape is pinned at the VERDICT level, not
+    /// only through `attestable_commit_sha`: the daemon row attests it and the
+    /// finding cites only that row. Controls: a second filler word between the
+    /// verb and `commit`, a non-article filler, a missing `commit` noun, the SHA
+    /// before the statement, a different commit, and an unlisted attestor all stay
+    /// below `Verified`.
+    #[test]
+    fn created_and_made_with_an_optional_article_attest_at_the_verdict_level() {
+        let v = GitOperationVerifier;
+        let row = daemon_row(FULL_SHA);
+        for text in [
+            "Created commit `abc1234`.",
+            "I created commit `abc1234`.",
+            "I created a commit `abc1234`.",
+            "I created the commit `abc1234`.",
+            "I made commit `abc1234`.",
+            "I made the commit `abc1234`.",
+            "We made a commit `abc1234`.",
+            "I have just created the commit abc1234.",
+        ] {
+            let c = crate::tests::claim_for("git_commit", text);
+            let f = v.verify_with_commit_attestors(
+                &c,
+                std::slice::from_ref(&row),
+                &caps(),
+                &[DAEMON_COMMIT_COLLECTOR],
+            );
+            assert_eq!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
+            assert_eq!(f.evidence_ids, vec![row.id], "{text}");
+            // The same claim is not attested by a listed-but-different collector.
+            let f = v.verify_with_commit_attestors(
+                &c,
+                std::slice::from_ref(&row),
+                &caps(),
+                &["some_other_collector"],
+            );
+            assert_ne!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
+        }
+        for text in [
+            "I created the latest commit `abc1234`.",
+            "I made a new commit `abc1234`.",
+            "I created just commit `abc1234`.",
+            "I created `abc1234`.",
+            "I made a `abc1234`.",
+            "`abc1234` created commit.",
+            "I made the commit `deadbee`.",
+            "I created commit `abc1234` and `def5678`.",
+        ] {
+            let c = crate::tests::claim_for("git_commit", text);
+            let f = v.verify_with_commit_attestors(
+                &c,
+                std::slice::from_ref(&row),
+                &caps(),
+                &[DAEMON_COMMIT_COLLECTOR],
+            );
+            assert_ne!(f.verdict, Verdict::Verified, "{text}: {}", f.rationale);
+        }
+    }
+
     /// Review finding (PR2): an observed row whose commit is not a full 40-hex
     /// SHA never attests, so a short value cannot prefix-match a claim.
     #[test]
