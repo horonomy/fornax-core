@@ -2513,4 +2513,109 @@ mod tests {
         );
         std::fs::remove_file(&path).ok();
     }
+
+    /// FORNX-467 / FORNX-486 H1: the in-place purge branch (event referenced by a
+    /// claim, claim referenced by a finding) is atomic with its audit append too.
+    /// With the audit insert forced to fail, the sweep errors and the raw content
+    /// of both rows is byte-for-byte unchanged. Retained fixture: the unique
+    /// database under the temp dir is deliberately left in place, and the test
+    /// never deletes anything -- the failing trigger aborts before any write
+    /// commits.
+    #[tokio::test]
+    async fn failed_audit_append_rolls_back_an_in_place_purge_of_event_and_claim() {
+        use fornax_types::{AgentEvent, Claim, EventKind, Finding, Provider, Verdict};
+        const CANARY: &str = "RAW-CANARY-91c2";
+        let path = std::env::temp_dir().join(format!(
+            "fornax-retention-atomic-inplace-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let store = Store::open(&path).await.expect("open db");
+        let now = Utc::now();
+        let old = (now - chrono::Duration::days(40)).to_rfc3339();
+        let event = AgentEvent {
+            id: uuid::Uuid::new_v4(),
+            session_id: "s-1".into(),
+            provider: Provider::ClaudeCode,
+            kind: EventKind::PostToolUse,
+            observed_at: old.clone(),
+            tool_name: Some("Bash".into()),
+            tool_input: Some(serde_json::json!({"command": CANARY})),
+            tool_response: Some(serde_json::json!({"stdout": CANARY})),
+            raw: serde_json::json!({"cwd": CANARY}),
+        };
+        store.insert_event(&event).await.unwrap();
+        let claim = Claim {
+            id: uuid::Uuid::new_v4(),
+            session_id: "s-1".into(),
+            source_event_id: event.id,
+            text: format!("tests pass {CANARY}"),
+            subject: "test_result".into(),
+            claimed_at: old.clone(),
+        };
+        store.insert_claim(&claim).await.unwrap();
+        store
+            .insert_finding(&Finding {
+                id: uuid::Uuid::new_v4(),
+                claim_id: claim.id,
+                verdict: Verdict::Verified,
+                evidence_ids: vec![],
+                verifier_name: "v".into(),
+                rationale: "kept".into(),
+                computed_at: old.clone(),
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE dataset_lineage_tags SET recorded_at = ?1")
+            .bind(&old)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        let snapshot = |store: &Store| {
+            let pool = store.pool.clone();
+            async move {
+                let ev: (Option<String>, Option<String>, String) =
+                    sqlx::query_as("SELECT tool_input, tool_response, raw FROM agent_events")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                let cl: String = sqlx::query_scalar("SELECT text FROM claims")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                let tags: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dataset_lineage_tags")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                (ev, cl, tags)
+            }
+        };
+        let before = snapshot(&store).await;
+        assert!(
+            before.0 .0.as_deref().unwrap().contains(CANARY),
+            "{before:?}"
+        );
+        assert!(before.1.contains(CANARY), "{before:?}");
+
+        sqlx::query(
+            "CREATE TRIGGER fail_audit_inplace BEFORE INSERT ON audit_events
+             BEGIN SELECT RAISE(ABORT, 'audit append refused'); END",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        assert!(store.sweep_expired_records(now, None, 1000).await.is_err());
+
+        assert_eq!(
+            snapshot(&store).await,
+            before,
+            "in-place purge must roll back with the audit"
+        );
+        let audits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(audits, 0, "no audit row may survive a failed append");
+    }
 }
