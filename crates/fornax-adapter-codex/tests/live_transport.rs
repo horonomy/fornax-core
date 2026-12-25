@@ -39,6 +39,35 @@ use std::time::{Duration, Instant};
 mod common;
 use common::free_tcp_port;
 
+/// Decides, from the raw (`OsString`) values of the two QA-hook variables,
+/// whether a prebuilt daemon is being supplied. Presence is tested on the raw
+/// value, never on a Unicode conversion: a present-but-non-Unicode value must
+/// not be mistaken for an absent one, or a half-set pair would silently fall
+/// through to the cargo build the hook promises never to fall back to.
+///
+/// `Ok(None)`: neither is set, build as usual. `Ok(Some(..))`: both set and
+/// valid. `Err(..)`: half-set, or the SHA-256 is not valid Unicode.
+fn prebuilt_override(
+    prebuilt: Option<std::ffi::OsString>,
+    expected: Option<std::ffi::OsString>,
+) -> Result<Option<(PathBuf, String)>, String> {
+    match (prebuilt, expected) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => {
+            Err("FORNAX_QA_PREBUILT_DAEMON_SHA256 is set without FORNAX_QA_PREBUILT_DAEMON".into())
+        }
+        (Some(_), None) => {
+            Err("FORNAX_QA_PREBUILT_DAEMON is set without FORNAX_QA_PREBUILT_DAEMON_SHA256".into())
+        }
+        (Some(bin), Some(expected)) => {
+            let expected = expected
+                .into_string()
+                .map_err(|_| "FORNAX_QA_PREBUILT_DAEMON_SHA256 is not valid Unicode".to_string())?;
+            Ok(Some((PathBuf::from(bin), expected)))
+        }
+    }
+}
+
 /// Resolves the real, guaranteed-fresh `fornax-daemon` binary for this test
 /// run. `env!("CARGO_BIN_EXE_*")` only resolves binaries that live in *this*
 /// crate (`fornax-hook-codex` does; `fornax-daemon` does not — a separate
@@ -70,6 +99,46 @@ use common::free_tcp_port;
 /// already up to date is a fast no-op; a stale or foreign binary gets
 /// genuinely rebuilt, every time, rather than guessed about.
 fn fresh_daemon_bin() -> PathBuf {
+    // Independent-QA hook: a runner with no toolchain supplies a prebuilt
+    // daemon plus its expected SHA-256. Both variables are required together
+    // and the file is hashed before use, so a stale or foreign binary can
+    // never be run silently; a mismatch or a half-set pair fails loudly
+    // rather than falling back to the cargo build below.
+    //
+    // The file is hashed and then executed by path, so the supplied location
+    // must be a private directory no other user can write to: this check
+    // proves the bytes at hash time, not that the path stays unchanged until
+    // the daemon is spawned.
+    let overrides = prebuilt_override(
+        std::env::var_os("FORNAX_QA_PREBUILT_DAEMON"),
+        std::env::var_os("FORNAX_QA_PREBUILT_DAEMON_SHA256"),
+    )
+    .unwrap_or_else(|message| panic!("{message}"));
+    if let Some((bin, expected)) = overrides {
+        assert!(
+            bin.is_absolute() && bin.is_file(),
+            "FORNAX_QA_PREBUILT_DAEMON must be an absolute path to an existing file: {}",
+            bin.display()
+        );
+        let out = Command::new("/usr/bin/shasum")
+            .args(["-a", "256"])
+            .arg(&bin)
+            .output()
+            .expect("spawn /usr/bin/shasum");
+        assert!(out.status.success(), "shasum failed for {}", bin.display());
+        let actual = String::from_utf8_lossy(&out.stdout);
+        let actual = actual.split_whitespace().next().unwrap_or_default();
+        assert!(
+            actual.eq_ignore_ascii_case(expected.trim()),
+            "prebuilt daemon {} SHA-256 {actual} != expected {expected}",
+            bin.display()
+        );
+        eprintln!(
+            "live_transport: using prebuilt daemon {} (sha256 {actual})",
+            bin.display()
+        );
+        return bin;
+    }
     let mut dir = std::env::current_exe().expect("current_exe");
     let profile_dir = loop {
         let is_profile_dir = dir
@@ -884,4 +953,71 @@ fn the_native_id_is_learned_even_when_the_daemon_was_down_at_session_meta() {
     );
     drop(daemon_guard);
     std::fs::remove_dir_all(&tmp).ok();
+}
+
+/// FORNX-477 review: the prebuilt-daemon QA hook must never treat a present
+/// but malformed variable as absent. These cover the pure decision only, so
+/// they touch no environment, filesystem or process state.
+mod prebuilt_override_decision {
+    use super::prebuilt_override;
+    use std::ffi::OsString;
+
+    fn os(s: &str) -> Option<OsString> {
+        Some(OsString::from(s))
+    }
+
+    #[test]
+    fn neither_variable_set_builds_as_usual() {
+        assert_eq!(prebuilt_override(None, None), Ok(None));
+    }
+
+    #[test]
+    fn both_set_returns_the_path_and_hash() {
+        let got = prebuilt_override(os("/private/d"), os("abc123"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.0, std::path::PathBuf::from("/private/d"));
+        assert_eq!(got.1, "abc123");
+    }
+
+    #[test]
+    fn a_hash_without_a_path_is_rejected_not_ignored() {
+        let err = prebuilt_override(None, os("abc123")).unwrap_err();
+        assert!(
+            err.contains("SHA256 is set without FORNAX_QA_PREBUILT_DAEMON"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_path_without_a_hash_is_rejected_not_ignored() {
+        let err = prebuilt_override(os("/private/d"), None).unwrap_err();
+        assert!(
+            err.contains("DAEMON is set without FORNAX_QA_PREBUILT_DAEMON_SHA256"),
+            "{err}"
+        );
+    }
+
+    /// The reviewed hole: a present, non-Unicode hash with no path used to map
+    /// to "absent" (`env::var(..).ok()`), so the run fell through to cargo.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_unicode_hash_without_a_path_is_rejected_not_treated_as_absent() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = Some(OsString::from_vec(vec![0x61, 0xff, 0xfe]));
+        let err = prebuilt_override(None, bad).unwrap_err();
+        assert!(
+            err.contains("SHA256 is set without FORNAX_QA_PREBUILT_DAEMON"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_unicode_hash_with_a_path_is_rejected_explicitly() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = Some(OsString::from_vec(vec![0x61, 0xff, 0xfe]));
+        let err = prebuilt_override(os("/private/d"), bad).unwrap_err();
+        assert!(err.contains("not valid Unicode"), "{err}");
+    }
 }

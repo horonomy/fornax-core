@@ -134,12 +134,19 @@ def growth(samples: list[dict], key: str) -> dict | None:
 
 
 def evaluate_thresholds(samples: list[dict], loss: dict, p99_ms: float | None,
-                        thr: dict, min_samples: int) -> list[dict]:
-    """Each result: name, status in PASS/FAIL/NOT_EVALUATED/not_set, observed, limit."""
+                        thr: dict, min_samples: int, totals: dict | None = None) -> list[dict]:
+    """Each result: name, status in PASS/FAIL/NOT_EVALUATED/not_set, observed, limit.
+
+    When `totals` is given, a run that delivered no event measured nothing: zero loss over zero events is
+    vacuous, so `events_delivered` is NOT_EVALUATED (a breach exit), never a measured pass."""
     out: list[dict] = []
     lost = loss.get("lost", 0) + loss.get("missing_in_store", 0) + loss.get("unresolved_misses", 0)
     out.append({"name": "zero_loss", "status": "PASS" if lost == 0 else "FAIL",
                 "observed": lost, "limit": 0})
+    if totals is not None:
+        delivered = totals.get("committed", 0)
+        out.append({"name": "events_delivered", "status": "PASS" if delivered > 0 else "NOT_EVALUATED",
+                    "observed": delivered, "limit": "> 0"})
 
     def growth_check(name: str, key: str, limit, field: str) -> None:
         if limit is None:
@@ -459,7 +466,8 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         run.cleanup()
     thr = {k: getattr(a, k) for k in ("max_rss_growth_pct", "max_fd_growth", "max_thread_growth", "max_p99_ms")}
-    results = evaluate_thresholds(result["samples"], result["loss"], result["totals"]["p99_ms"], thr, a.min_samples)
+    results = evaluate_thresholds(result["samples"], result["loss"], result["totals"]["p99_ms"], thr, a.min_samples,
+                                    result["totals"])
     code = exit_code_for(results)
     params = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()
               if k not in ("out_dir", "daemon", "load_harness", "label", "git_rev")}

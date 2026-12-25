@@ -2001,10 +2001,13 @@ fn vcs_operation_attestors() -> &'static [&'static str] {
 }
 
 /// The collectors a shipped build accepts for a `created` git outcome. Empty,
-/// and pinned empty by an integration test (FORNX-504 item 1): the generic
-/// attested Review cap behind it still uses the digit+letter shape rule, so a
-/// future host git/CI collector added here must first apply the hex-only rule
-/// there (`has_unexplained_sha_shape`) and change that test on purpose.
+/// and pinned empty by an integration test (FORNX-504 item 1). The generic
+/// `created` arm behind it already caps with the hex-only SHA rule
+/// (`has_unexplained_sha_shape`), but it does not apply the claim-wording gate
+/// (`refuses_attestation`: other-commit context, negation or deferral, and the
+/// closed plain past-tense shape) that only the daemon's `commit_reachable` arm
+/// applies. A future host git/CI collector added here must first apply that gate
+/// in the generic arm and change that test on purpose.
 pub fn shipped_vcs_operation_attestors() -> &'static [&'static str] {
     &[]
 }
