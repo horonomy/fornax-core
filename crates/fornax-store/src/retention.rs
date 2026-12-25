@@ -2618,4 +2618,32 @@ mod tests {
             .unwrap();
         assert_eq!(audits, 0, "no audit row may survive a failed append");
     }
+
+    /// FORNX-467 / FORNX-486 H1 (structural guard, executes no sweep): in
+    /// `sweep_expired_records` the `RecordPurged` audit append runs on the same
+    /// transaction (`&mut tx`) and comes after the in-place `UPDATE`s and before
+    /// `tx.commit()`. Moving the append out of the transaction or after the
+    /// commit would break purge/audit atomicity for the in-place and claim
+    /// branches. This reads the source text only; it opens no database and
+    /// performs no write or deletion. It is an ordering guard, not a behavioural
+    /// rollback proof.
+    #[test]
+    fn sweep_audit_append_stays_on_the_purge_transaction_before_commit() {
+        let src = include_str!("retention.rs");
+        let from = src
+            .find("pub async fn sweep_expired_records")
+            .expect("sweep fn present");
+        let body = &src[from..];
+        let commit = body.find("tx.commit().await?;").expect("commit present");
+        let body = &body[..commit];
+        let audit = body
+            .find("append_audit_event_locked(&mut tx")
+            .expect("audit append must run on the sweep transaction");
+        for update in ["UPDATE agent_events", "UPDATE claims SET text"] {
+            let at = body
+                .find(update)
+                .unwrap_or_else(|| panic!("{update} present"));
+            assert!(at < audit, "{update} must precede the audit append");
+        }
+    }
 }
