@@ -65,6 +65,17 @@ class Thresholds(unittest.TestCase):
         self.assertEqual(by_name(res)["rss_growth_pct"]["status"], "NOT_EVALUATED")
         self.assertEqual(s.exit_code_for(res), s.EXIT_BREACH)
 
+    def test_zero_delivered_events_is_not_a_measured_pass(self):
+        # Zero loss over zero events is vacuous: with NO thresholds set the run must still not pass.
+        r = s.evaluate_thresholds(samples([1000] * 10), NO_LOSS, None, {}, 5, {"committed": 0, "submitted": 0})
+        self.assertEqual(by_name(r)["events_delivered"]["status"], "NOT_EVALUATED")
+        self.assertEqual(s.exit_code_for(r), s.EXIT_BREACH)
+
+    def test_delivered_events_keep_a_flat_run_passing(self):
+        r = s.evaluate_thresholds(samples([1000] * 10), NO_LOSS, 7.0, {}, 5, {"committed": 500, "submitted": 500})
+        self.assertEqual(by_name(r)["events_delivered"]["status"], "PASS")
+        self.assertEqual(s.exit_code_for(r), s.EXIT_PASS)
+
     def test_unset_thresholds_are_not_enforced(self):
         res = s.evaluate_thresholds(samples([1000, 9000] * 5), NO_LOSS, 7.0, THR_NONE, 5)
         self.assertEqual(s.exit_code_for(res), s.EXIT_PASS)
