@@ -25,6 +25,13 @@ jobs:
   # change must validate itself), and the contract/schema surfaces
   # (`crates/fornax-types/**`, `crates/fornax-adapter-conformance/**`,
   # FORNX-14/230/231) that cross-repo consumers depend on.
+  # The release candidate manifest (`release/**`) pins the exact commits that
+  # release gates run against, so a change to it also runs the full suite: a
+  # re-pin PR must show the required `rust` check passing on its own head, not
+  # a skipped one (the owner-merge runner refuses a skipped required check).
+  # The release evidence and claims documents (`docs/release/**`) are held to the
+  # same standard: the release notes and assurance records state what the
+  # candidate does, so a change to them is validated against its own head.
   #
   # `push` (the release/main lane) and manual `workflow_dispatch` always
   # resolve to `code=true` here — path filtering only ever narrows the PR
@@ -64,7 +71,7 @@ jobs:
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if echo "$changed" | grep -Eq '\.rs$|(^|/)Cargo\.(toml|lock)$|^\.github/|^crates/fornax-types/|^crates/fornax-adapter-conformance/'; then
+          if echo "$changed" | grep -Eq '\.rs$|(^|/)Cargo\.(toml|lock)$|^\.github/|^release/|^docs/release/|^crates/fornax-types/|^crates/fornax-adapter-conformance/'; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
@@ -91,7 +98,7 @@ jobs:
       - name: t2 (post-toolchain)
         id: t2
         run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         id: rust_cache
       - name: t3 (post-cache-restore)
         id: t3
@@ -160,7 +167,7 @@ jobs:
       - name: t2 (post-toolchain)
         id: t2
         run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         id: rust_cache
       - name: t3 (post-cache-restore)
         id: t3
@@ -227,7 +234,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ". -> target"
       - name: build fornax-host-trust-exec and its test fixtures
@@ -244,7 +251,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: check workspace has crates
         id: has_crates
         run: |
@@ -264,3 +271,24 @@ jobs:
       - name: cargo audit
         if: steps.has_crates.outputs.present == 'true'
         run: cargo audit
+
+  # README version statement vs Cargo.toml and tags. Runs on every event (no
+  # path filter) because a README-only change is exactly what can drift.
+  docs-drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: README version statement matches Cargo.toml and tags
+        run: |
+          python3 scripts/test_check_readme_versions.py
+          python3 scripts/check_readme_versions.py
+      - name: public-product.json matches the repository
+        run: |
+          python3 -B scripts/test_check_public_product.py
+          python3 -B scripts/check_public_product.py
+      - name: docs links resolve and fenced commands are classified
+        run: |
+          python3 -B scripts/test_check_docs.py
+          python3 -B scripts/check_docs.py

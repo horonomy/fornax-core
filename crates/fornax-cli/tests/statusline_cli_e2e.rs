@@ -14,9 +14,11 @@
 //! property of the shared host, is tested there against a real custom script,
 //! and is deliberately not duplicated (or silently skipped) here.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
@@ -25,12 +27,27 @@ fn fornax_bin() -> &'static str {
     env!("CARGO_BIN_EXE_fornax")
 }
 
+/// Ports this process handed out as "closed". A released port can be given to
+/// another bind in the same process (FORNX-504: `hung_port` re-binding a port
+/// `closed_port` just freed made the closed-port tests flaky), so every bind
+/// below skips ports already handed out as closed.
+fn closed_ports() -> &'static Mutex<HashSet<u16>> {
+    static CLOSED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    CLOSED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 /// A port with nothing listening on it: bound to prove it is free, then
 /// released. Hardcoding one would make this test fail for whoever happens to
 /// be running something there.
 fn closed_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    let mut closed = closed_ports().lock().unwrap();
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if closed.insert(port) {
+            return port;
+        }
+    }
 }
 
 /// A port where something is listening but will never answer: a daemon that
@@ -40,8 +57,15 @@ fn closed_port() -> u16 {
 /// the socket, and a closed socket is a refusal — which is the other case
 /// entirely, and already covered.
 fn hung_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (listener, port) = loop {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Taken while holding the lock so a concurrent `closed_port` cannot
+        // release this very port between the check and the listen.
+        if !closed_ports().lock().unwrap().contains(&port) {
+            break (listener, port);
+        }
+    };
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             std::thread::spawn(move || {

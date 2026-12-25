@@ -26,6 +26,7 @@ pub mod extension;
 pub mod graph;
 pub mod host_adapter_manifest;
 pub mod host_event;
+pub mod ingest_client;
 pub use host_adapter_manifest::{
     decode_host_adapter_manifest, HostAdapterManifest, HostManifestRejection,
     MAX_HOST_ADAPTER_MANIFEST_BYTES,
@@ -398,6 +399,22 @@ pub enum ProcessObservationDetail {
     /// this host reading the actual file, never a provider's own claim
     /// about a hash.
     ArtifactHashVerified { path: String, sha256_hex: String },
+    /// FORNX-501: the daemon's own in-process observation (via `fornax-vcs`/
+    /// `gix`, never a `git` subprocess and never the agent's account) that
+    /// `commit_sha` is a commit reachable from the current `HEAD` of the
+    /// operator-configured repository `repo_root` and NOT reachable from
+    /// `baseline_commit`, the `HEAD` the daemon recorded when the session
+    /// announced itself (`None` when the repository had no commits then).
+    /// A row of this shape is attestation only when it carries the reserved
+    /// daemon collector name and `DaemonAcquisition` origin
+    /// ([`crate::provenance_guard::DAEMON_COMMIT_COLLECTOR`]); it says
+    /// nothing about WHO made the commit or whether it matches any claim.
+    CommitReachable {
+        repo_root: String,
+        commit_sha: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        baseline_commit: Option<String>,
+    },
     /// FORNX-302: aggregated CI check-run status for one commit SHA, queried
     /// from the CI provider's own API (GitHub Actions, via the `fornax-ci`
     /// crate's `GitHubCiStatusSensor` — the one producer today).
