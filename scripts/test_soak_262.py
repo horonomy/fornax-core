@@ -1,6 +1,9 @@
 import json
+import itertools
+import math
 import os
 import shutil
+import sqlite3
 import signal
 import subprocess
 import sys
@@ -1108,6 +1111,101 @@ class Reconcile(unittest.TestCase):
             totals, loss = s.reconcile(db, [self._ledger(d, rows)])
             self.assertEqual(loss["missing_in_store"], 1)
             self.assertEqual(totals["submit_errors"], 1)
+
+
+def _strict_loads(text):
+    def refuse(constant):
+        raise ValueError(f"non-standard JSON constant {constant}")
+    return json.loads(text, parse_constant=refuse)
+
+
+class FiniteMetrics(unittest.TestCase):
+    """Missing latency vs non-finite measured latency (FORNX-262 evaluator + report encoding, no real run)."""
+
+    THR = {**THR_NONE, "max_p99_ms": 100}
+
+    def _reconcile(self, rows):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        led = Path(d) / "l.jsonl"
+        led.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        db = Path(d) / "s.db"
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE agent_events (id TEXT)")
+        con.executemany("INSERT INTO agent_events VALUES (?)", [(r["id"],) for r in rows])
+        con.commit()
+        con.close()
+        return s.reconcile(db, [led])
+
+    def _verdict(self, rows):
+        totals, loss = self._reconcile(rows)
+        res = s.evaluate_thresholds(samples([1000] * 10), loss, totals["p99_ms"], self.THR, 5, totals,
+                                    late_unmeasured=totals.get("late_unmeasured", 0))
+        return totals, loss, by_name(res), s.exit_code_for(res)
+
+    def test_invalid_measured_latency_is_loss_and_never_a_pass_in_any_row_order(self):
+        good = {"id": "g1", "outcome": "within_budget", "latency_ms": 5.0}
+        good2 = {"id": "g2", "outcome": "within_budget", "latency_ms": 6.0}
+        for label, bad_value in (("nan", float("nan")), ("inf", float("inf")), ("-inf", float("-inf")),
+                                 ("negative", -1.0), ("string", "5"), ("bool", True)):
+            bad = {"id": "bad", "outcome": "within_budget", "latency_ms": bad_value}
+            for order in itertools.permutations((good, good2, bad)):
+                with self.subTest(value=label, order=[r["id"] for r in order]):
+                    totals, loss, res, code = self._verdict(list(order))
+                    self.assertEqual(totals["invalid_latency_ids"], 1)
+                    self.assertEqual(loss["unresolved_misses"], 1)
+                    self.assertEqual(res["zero_loss"]["status"], "FAIL")
+                    self.assertEqual(code, s.EXIT_BREACH)
+                    self.assertEqual(totals["p99_ms"], 6.0)      # the invalid value never reaches the percentile
+                    self.assertTrue(math.isfinite(totals["max_ms"]))
+
+    def test_missing_latency_contrasts_with_invalid_latency(self):
+        late_missing = {"id": "m", "outcome": "late", "latency_ms": None}
+        ok = {"id": "g", "outcome": "within_budget", "latency_ms": 5.0}
+        totals, loss, res, code = self._verdict([ok, late_missing])
+        self.assertEqual(res["zero_loss"]["status"], "PASS")          # missing latency is not loss ...
+        self.assertEqual(res["p99_ms"]["status"], "NOT_EVALUATED")     # ... but the tail is incomplete
+        self.assertEqual(code, s.EXIT_BREACH)
+        invalid = {"id": "m", "outcome": "late", "latency_ms": float("nan")}
+        totals, loss, res, code = self._verdict([ok, invalid])
+        self.assertEqual(res["zero_loss"]["status"], "FAIL")          # ... whereas invalid data is loss
+        self.assertEqual(code, s.EXIT_BREACH)
+        self.assertEqual(totals["late_unmeasured"], 0)
+
+    def test_non_finite_measured_p99_fails_and_is_encoded_as_standard_json(self):
+        for bad in (float("nan"), float("inf")):
+            res = s.evaluate_thresholds(samples([1000] * 10), NO_LOSS, bad, self.THR, 5, {"committed": 5})
+            self.assertEqual(by_name(res)["p99_ms"]["status"], "FAIL")
+            self.assertEqual(s.exit_code_for(res), s.EXIT_BREACH)
+            text = json.dumps(s.standard_json({"thresholds": res}), allow_nan=False)
+            self.assertEqual(_strict_loads(text)["thresholds"][-1]["observed"], repr(bad))
+
+    def test_standard_json_encodes_only_non_finite_floats(self):
+        src = {"a": [1.5, float("nan"), {"b": float("-inf")}], "c": 3, "d": None, "e": True, "f": "nan"}
+        out = s.standard_json(src)
+        self.assertEqual(out, {"a": [1.5, "nan", {"b": "-inf"}], "c": 3, "d": None, "e": True, "f": "nan"})
+        _strict_loads(json.dumps(out, allow_nan=False))
+        self.assertTrue(math.isnan(src["a"][1]))                      # the input is not mutated
+
+    def test_main_writes_standard_json_when_the_measured_p99_is_nan(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ident = RunIdentity.ident()
+
+        class FakeRun:
+            def __init__(self, a): pass
+            def execute(self):
+                return {"samples": [], "loss": {}, "actual_duration_s": 1.0, "notes": [],
+                        "totals": {"p99_ms": float("nan"), "committed": 5}}
+            def cleanup(self): pass
+
+        with mock.patch.object(s, "Run", FakeRun), mock.patch.object(s, "observe_identity", lambda a: ident):
+            code = s.main(["--daemon", sys.executable, "--load-harness", sys.executable, "--duration-s", "60",
+                           "--max-p99-ms", "10", "--out-dir", str(tmp)])
+        self.assertEqual(code, s.EXIT_BREACH)
+        rep = _strict_loads((tmp / "soak-report.json").read_text())
+        self.assertEqual(rep["verdict"], "THRESHOLD_BREACH")
+        self.assertEqual(rep["totals"]["p99_ms"], "nan")
 
 
 @unittest.skipUnless(os.environ.get("FORNAX_SOAK_DAEMON") and os.environ.get("FORNAX_SOAK_LOAD_HARNESS"),
