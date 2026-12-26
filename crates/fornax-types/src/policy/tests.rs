@@ -1156,7 +1156,7 @@ fn frozen_fixture_envelope_bytes() -> Vec<u8> {
         vec![binding],
         1,
         "2026-01-01T00:00:00Z",
-        "2027-01-01T00:00:00Z",
+        "2099-01-01T00:00:00Z",
     );
     let payload_bytes = serde_json::to_vec(&payload).unwrap();
     let sk = primary_signing_key();
@@ -1354,7 +1354,7 @@ fn t40_key_not_yet_valid_via_not_before_is_rejected() {
     let trust = trust_store(vec![trusted_key_for(
         "primary",
         &sk,
-        Some("2027-01-01T00:00:00Z"),
+        Some("2099-01-01T00:00:00Z"),
         None,
     )]);
     let err = verify_bundle(&envelope, &trust, base_now()).unwrap_err();
