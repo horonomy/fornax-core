@@ -1172,6 +1172,26 @@ fn generate_signed_bundle_fixture_v1() {
     println!("{}", serde_json::to_string_pretty(&value).unwrap());
 }
 
+/// SPE-455: the standard test bundle window must not depend on today's date. A bundle that expires at 2099
+/// verifies at fixed times after 2027 (the old hard-coded expiry) and is still rejected once it has expired.
+#[test]
+fn test_bundle_window_is_independent_of_the_real_clock() {
+    let (envelope, trust) =
+        valid_envelope_and_trust("2026-01-01T00:00:00Z", "2099-01-01T00:00:00Z");
+    for now in [
+        "2027-01-02T00:00:00Z",
+        "2028-06-01T00:00:00Z",
+        "2098-12-31T00:00:00Z",
+    ] {
+        let now: DateTime<Utc> = now.parse().unwrap();
+        verify_bundle(&envelope, &trust, now)
+            .unwrap_or_else(|e| panic!("bundle must verify at {now}: {e:?}"));
+    }
+    let after: DateTime<Utc> = "2099-01-02T00:00:00Z".parse().unwrap();
+    let err = verify_bundle(&envelope, &trust, after).unwrap_err();
+    assert!(matches!(err, BundleRejection::BundleExpired { .. }));
+}
+
 #[test]
 fn t28_valid_signature_in_window_verifies() {
     let (envelope, trust) =
