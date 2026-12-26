@@ -143,6 +143,17 @@ def growth(samples: list[dict], key: str) -> dict | None:
             "pct": ((final - base) / base * 100.0) if base else None, "max": max(vals)}
 
 
+def _loss_total(loss: dict) -> int | None:
+    """Sum of the three loss counters, or None if any is not a non-negative int (absent counts as 0)."""
+    total = 0
+    for key in ("lost", "missing_in_store", "unresolved_misses"):
+        v = loss.get(key, 0)
+        if type(v) is not int or v < 0:
+            return None
+        total += v
+    return total
+
+
 def evaluate_thresholds(samples: list[dict], loss: dict, p99_ms: float | None,
                         thr: dict, min_samples: int, totals: dict | None = None, *,
                         late_unmeasured: int = 0) -> list[dict]:
@@ -158,9 +169,13 @@ def evaluate_thresholds(samples: list[dict], loss: dict, p99_ms: float | None,
         # An int here is almost certainly a late-event count that belongs in `late_unmeasured=`.
         raise TypeError("totals must be a dict or None; pass late_unmeasured by keyword")
     out: list[dict] = []
-    lost = loss.get("lost", 0) + loss.get("missing_in_store", 0) + loss.get("unresolved_misses", 0)
-    out.append({"name": "zero_loss", "status": "PASS" if lost == 0 else "FAIL",
-                "observed": lost, "limit": 0})
+    lost = _loss_total(loss)
+    if lost is None:
+        # A negative or non-integer count is a broken measurement; summing could hide a real loss.
+        out.append({"name": "zero_loss", "status": "NOT_EVALUATED", "observed": None, "limit": 0})
+    else:
+        out.append({"name": "zero_loss", "status": "PASS" if lost == 0 else "FAIL",
+                    "observed": lost, "limit": 0})
     if totals is not None:
         delivered = totals.get("committed", 0)
         out.append({"name": "events_delivered", "status": "PASS" if delivered > 0 else "NOT_EVALUATED",
@@ -188,6 +203,10 @@ def evaluate_thresholds(samples: list[dict], loss: dict, p99_ms: float | None,
         out.append({"name": "p99_ms", "status": "not_set", "observed": p99_ms, "limit": None})
     elif p99_ms is None:
         out.append({"name": "p99_ms", "status": "NOT_EVALUATED", "observed": None, "limit": lim})
+    elif p99_ms < 0:
+        # Latency cannot be negative: a broken measurement, not a pass under any ceiling. (nan is not < 0 and
+        # falls through to the unordered fail-closed branch below.)
+        out.append({"name": "p99_ms", "status": "NOT_EVALUATED", "observed": p99_ms, "limit": lim})
     elif not p99_ms <= lim:
         # `not <=` (not `>`): an unordered value (nan observation or limit) fails closed, as it always did.
         out.append({"name": "p99_ms", "status": "FAIL", "observed": p99_ms, "limit": lim})
@@ -200,7 +219,9 @@ def evaluate_thresholds(samples: list[dict], loss: dict, p99_ms: float | None,
 
 
 def exit_code_for(results: list[dict]) -> int:
-    return EXIT_PASS if all(r["status"] in ("PASS", "not_set") for r in results) else EXIT_BREACH
+    # An empty result list evaluated nothing, so it can never be a pass.
+    ok = bool(results) and all(r["status"] in ("PASS", "not_set") for r in results)
+    return EXIT_PASS if ok else EXIT_BREACH
 
 
 def _label_lines(rep: dict) -> list[str]:

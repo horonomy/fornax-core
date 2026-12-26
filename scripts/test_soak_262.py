@@ -116,6 +116,59 @@ class Thresholds(unittest.TestCase):
         self.assertEqual(s.percentile(list(range(1, 101)), 99), 99)
 
 
+class MeasurementValidity(unittest.TestCase):
+    """Impossible or unusable measurements are never a measured pass (FORNX-262 evaluator, pure logic)."""
+
+    def _eval(self, loss=NO_LOSS, p99=7.0, thr=None):
+        thr = {**THR_NONE, "max_p99_ms": 10} if thr is None else thr
+        return s.evaluate_thresholds(samples([1000] * 10), loss, p99, thr, 5, {"committed": 500})
+
+    def test_negative_loss_counts_cannot_cancel_a_real_loss(self):
+        res = self._eval({"lost": -1, "missing_in_store": 1, "unresolved_misses": 0})
+        self.assertEqual(by_name(res)["zero_loss"]["status"], "NOT_EVALUATED")
+        self.assertEqual(s.exit_code_for(res), s.EXIT_BREACH)
+
+    def test_non_integer_loss_counts_are_not_a_measured_pass(self):
+        for bad in (None, 0.0, "0", True, float("nan")):
+            res = self._eval({"lost": bad, "missing_in_store": 0, "unresolved_misses": 0})
+            self.assertEqual(by_name(res)["zero_loss"]["status"], "NOT_EVALUATED", bad)
+            self.assertEqual(s.exit_code_for(res), s.EXIT_BREACH, bad)
+
+    def test_absent_loss_keys_still_count_as_zero(self):
+        res = self._eval({})
+        self.assertEqual(by_name(res)["zero_loss"]["status"], "PASS")
+        self.assertEqual(s.exit_code_for(res), s.EXIT_PASS)
+
+    def test_real_loss_is_still_a_fail_not_not_evaluated(self):
+        res = self._eval({"lost": 2, "missing_in_store": 0, "unresolved_misses": 0})
+        self.assertEqual(by_name(res)["zero_loss"]["status"], "FAIL")
+        self.assertEqual(by_name(res)["zero_loss"]["observed"], 2)
+
+    def test_impossible_p99_is_not_a_pass(self):
+        # Negative latency is a broken measurement (NOT_EVALUATED). nan stays unordered/fail-closed (FAIL) and
+        # +inf exceeds any ceiling (FAIL), as established by the unordered-p99 behavior this stack keeps.
+        expected = {-5.0: "NOT_EVALUATED", float("-inf"): "NOT_EVALUATED", float("nan"): "FAIL",
+                    float("inf"): "FAIL"}
+        for bad, status in expected.items():
+            res = self._eval(p99=bad)
+            self.assertEqual(by_name(res)["p99_ms"]["status"], status, bad)
+            self.assertEqual(s.exit_code_for(res), s.EXIT_BREACH, bad)
+
+    def test_negative_p99_wins_over_late_unmeasured_note(self):
+        res = by_name(s.evaluate_thresholds(samples([1000] * 10), NO_LOSS, -1.0, {**THR_NONE, "max_p99_ms": 10}, 5,
+                                            {"committed": 5}, late_unmeasured=3))
+        self.assertEqual(res["p99_ms"]["status"], "NOT_EVALUATED")
+
+    def test_zero_p99_is_a_valid_measurement(self):
+        self.assertEqual(by_name(self._eval(p99=0.0))["p99_ms"]["status"], "PASS")
+
+    def test_no_results_is_never_a_pass(self):
+        self.assertEqual(s.exit_code_for([]), s.EXIT_BREACH)
+
+    def test_unknown_status_is_a_breach(self):
+        self.assertEqual(s.exit_code_for([{"name": "x", "status": "WEIRD"}]), s.EXIT_BREACH)
+
+
 class Args(unittest.TestCase):
     def parse(self, *extra, daemon=sys.executable, harness=sys.executable, dur="10"):
         a = s.build_parser().parse_args(["--daemon", daemon, "--load-harness", harness, "--duration-s", dur,
@@ -780,7 +833,9 @@ class RunIdentity(unittest.TestCase):
             calls.append("observe"); return next(it)
 
         with mock.patch.object(s, "Run", FakeRun), mock.patch.object(s, "observe_identity", observe), \
-                mock.patch.object(s, "evaluate_thresholds", lambda *x, **k: []):
+                mock.patch.object(s, "evaluate_thresholds",
+                                  lambda *x, **k: [{"name": "stub", "status": "PASS", "observed": None,
+                                                    "limit": None}]):  # [] is now a breach
             code = s.main(["--daemon", sys.executable, "--load-harness", sys.executable, "--duration-s", "60",
                            "--out-dir", str(tmp)])
         self.assertEqual(code, s.EXIT_PASS)
