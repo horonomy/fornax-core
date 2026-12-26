@@ -1046,6 +1046,18 @@ class Reconcile(unittest.TestCase):
         self.assertEqual(loss["unresolved_misses"], 1)                     # "b" fails closed as loss
         self.assertEqual(totals["p99_ms"], 1500.0)                         # "b" excluded from the latency metrics
 
+    def test_within_budget_event_without_latency_is_not_a_p99_pass_in_either_order(self):
+        # A durable within_budget row with no latency is an incomplete ledger row: it must be counted as unmeasured
+        # like a late one, never skipped into a p99 PASS over the remaining events.
+        ok = {"id": "a", "outcome": "within_budget", "latency_ms": 1.0}
+        for name, rows in {"ok,null": [ok, {"id": "b", "outcome": "within_budget", "latency_ms": None}],
+                           "null,ok": [{"id": "b", "outcome": "within_budget"}, ok]}.items():
+            with self.subTest(order=name):
+                totals, _, res, code = self._evaluate(rows, 10)
+                self.assertEqual(totals["late_unmeasured"], 1)
+                self.assertEqual(res["p99_ms"]["status"], "NOT_EVALUATED")
+                self.assertEqual(code, s.EXIT_BREACH)
+
     def test_known_breach_stays_a_fail_and_other_controls(self):
         ok = {"id": "a", "outcome": "within_budget", "latency_ms": 20.0}
         late_null = {"id": "b", "outcome": "late", "latency_ms": None}
