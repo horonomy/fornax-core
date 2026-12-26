@@ -327,6 +327,77 @@ class Reconcile(unittest.TestCase):
             self.assertGreaterEqual(totals["p99_ms"], 900.0)
             self.assertEqual(loss["missing_in_store"], 0)
 
+    def _two_ledgers(self, d, first, second):
+        a, b = Path(d) / "chunk1.jsonl", Path(d) / "chunk2.jsonl"
+        a.write_text("\n".join(json.dumps(r) for r in first) + "\n")
+        b.write_text("\n".join(json.dumps(r) for r in second) + "\n")
+        return [a, b]
+
+    def test_contradictory_duplicate_ids_fail_closed_in_every_order(self):
+        # Store holds only b. `a` is recorded both accepted and as a submit error: the accepted-but-missing
+        # event must not vanish, whichever row or chunk comes first.
+        a_ok = {"id": "a", "outcome": "within_budget", "latency_ms": 900.0}
+        a_err = {"id": "a", "outcome": "write_failed"}
+        b_ok = {"id": "b", "outcome": "within_budget", "latency_ms": 1.0}
+        layouts = {"same ledger ok,err": ([a_ok, a_err, b_ok],), "same ledger err,ok": ([a_err, a_ok, b_ok],),
+                   "chunks ok|err": ([a_ok], [a_err, b_ok]), "chunks err|ok": ([a_err], [a_ok, b_ok])}
+        results = {}
+        for label, parts in layouts.items():
+            with self.subTest(layout=label), tempfile.TemporaryDirectory() as d:
+                db = self._db(d, ["b"])
+                if len(parts) == 1:
+                    ledgers = [self._ledger(d, parts[0])]
+                else:
+                    ledgers = self._two_ledgers(d, *parts)
+                totals, loss = s.reconcile(db, ledgers)
+                results[label] = (totals, loss)
+                self.assertEqual(loss["unresolved_misses"], 1)
+                self.assertEqual(totals["contradictory_duplicate_ids"], 1)
+                self.assertEqual(totals["submitted"], 2)
+                self.assertLess(totals["p99_ms"], 900.0)  # the contradictory id's latency is not measured
+                r = s.evaluate_thresholds(samples([1000] * 10), loss, totals["p99_ms"], THR_NONE, 5)
+                self.assertEqual(by_name(r)["zero_loss"]["status"], "FAIL")
+        self.assertEqual(len({json.dumps(v, sort_keys=True) for v in results.values()}), 1)  # order-independent
+
+    def test_same_outcome_with_different_timing_is_unresolved_in_every_order(self):
+        # Both rows say within_budget but disagree on latency (or one omits it): not equivalent evidence, so the
+        # id is unresolved and contributes no latency, whichever row or chunk comes first.
+        fast = {"id": "a", "outcome": "within_budget", "latency_ms": 1.0}
+        slow = {"id": "a", "outcome": "within_budget", "latency_ms": 900.0}
+        bare = {"id": "a", "outcome": "within_budget"}
+        b_ok = {"id": "b", "outcome": "within_budget", "latency_ms": 2.0}
+        results = {}
+        for name, (x, y) in {"fast/slow": (fast, slow), "slow/fast": (slow, fast),
+                             "fast/bare": (fast, bare), "bare/fast": (bare, fast)}.items():
+            for layout in ("same ledger", "separate chunks"):
+                with self.subTest(rows=name, layout=layout), tempfile.TemporaryDirectory() as d:
+                    db = self._db(d, ["a", "b"])
+                    ledgers = ([self._ledger(d, [x, y, b_ok])] if layout == "same ledger"
+                               else self._two_ledgers(d, [x], [y, b_ok]))
+                    totals, loss = s.reconcile(db, ledgers)
+                    results[(name, layout)] = json.dumps([totals, loss], sort_keys=True)
+                    self.assertEqual(loss["unresolved_misses"], 1)
+                    self.assertEqual(totals["contradictory_duplicate_ids"], 1)
+                    self.assertEqual(totals["p99_ms"], 2.0)   # only b's latency is measured
+                    self.assertEqual(totals["max_ms"], 2.0)
+                    r = s.evaluate_thresholds(samples([1000] * 10), loss, totals["p99_ms"], {**THR_NONE, "max_p99_ms": 10}, 5)
+                    self.assertEqual(by_name(r)["zero_loss"]["status"], "FAIL")
+                    self.assertEqual(by_name(r)["p99_ms"]["status"], "PASS")   # the 900 ms row never reaches p99
+        pairs = [("fast/slow", "slow/fast"), ("fast/bare", "bare/fast")]
+        for a, b in pairs:
+            for layout in ("same ledger", "separate chunks"):
+                self.assertEqual(results[(a, layout)], results[(b, layout)])
+
+    def test_identical_duplicate_rows_collapse_and_unique_ids_are_unchanged(self):
+        row = {"id": "a", "outcome": "within_budget", "latency_ms": 5.0}
+        with tempfile.TemporaryDirectory() as d:
+            totals, loss = s.reconcile(self._db(d, ["a", "b"]),
+                                       [self._ledger(d, [row, row, {"id": "b", "outcome": "within_budget",
+                                                                    "latency_ms": 1.0}])])
+        self.assertEqual((totals["submitted"], totals["committed"], totals["contradictory_duplicate_ids"]), (2, 2, 0))
+        self.assertEqual(loss["unresolved_misses"], 0)
+        self.assertEqual(totals["max_ms"], 5.0)
+
     def test_missing_event_is_loss_and_unadmitted_is_not(self):
         with tempfile.TemporaryDirectory() as d:
             rows = [{"id": "a", "outcome": "within_budget", "latency_ms": 1.0},
