@@ -77,6 +77,34 @@ class Thresholds(unittest.TestCase):
         self.assertEqual(by_name(r)["events_delivered"]["status"], "PASS")
         self.assertEqual(s.exit_code_for(r), s.EXIT_PASS)
 
+    def test_sparse_metric_observations_are_not_evaluable(self):
+        # Fewer usable RSS observations than --min-samples (5): NOT_EVALUATED, which is a breach.
+        cases = {"2 of 5": [100, None, None, None, 100],
+                 "2 of 10": [100] + [None] * 8 + [100],
+                 "4 of 5": [100, 100, None, 100, 100]}
+        for label, rss in cases.items():
+            with self.subTest(case=label):
+                r = s.evaluate_thresholds(samples(rss), NO_LOSS, 7.0, {"max_rss_growth_pct": 5}, 5)
+                self.assertEqual(by_name(r)["rss_growth_pct"]["status"], "NOT_EVALUATED")
+                self.assertEqual(s.exit_code_for(r), s.EXIT_BREACH)
+
+    def test_enough_usable_observations_still_evaluate_and_metrics_are_independent(self):
+        # Exactly --min-samples usable values (gaps elsewhere do not matter) evaluate normally.
+        ok = samples([100, 100, 100, 100, 100, 100], fds=[10, None, None, None, None, None])
+        r = by_name(s.evaluate_thresholds(ok, NO_LOSS, 7.0, {"max_rss_growth_pct": 5, "max_fd_growth": 2}, 5))
+        self.assertEqual(r["rss_growth_pct"]["status"], "PASS")        # unaffected by the sparse fds
+        self.assertEqual(r["fd_growth"]["status"], "NOT_EVALUATED")    # one usable fds observation
+        grow = samples([100] * 5 + [200] * 5)
+        self.assertEqual(by_name(s.evaluate_thresholds(grow, NO_LOSS, 7.0, {"max_rss_growth_pct": 5}, 5))
+                         ["rss_growth_pct"]["status"], "FAIL")          # real breach still a FAIL
+        exact = samples([100, 100, 100, None, 100, 100])               # 5 usable of 6 == min 5
+        self.assertEqual(by_name(s.evaluate_thresholds(exact, NO_LOSS, 7.0, {"max_rss_growth_pct": 5}, 5))
+                         ["rss_growth_pct"]["status"], "PASS")
+
+    def test_sparse_metric_with_unset_limit_stays_not_set(self):
+        r = by_name(s.evaluate_thresholds(samples([100, None, None, None, 100]), NO_LOSS, 7.0, {}, 5))
+        self.assertEqual(r["rss_growth_pct"]["status"], "not_set")
+
     def test_unset_thresholds_are_not_enforced(self):
         res = s.evaluate_thresholds(samples([1000, 9000] * 5), NO_LOSS, 7.0, THR_NONE, 5)
         self.assertEqual(s.exit_code_for(res), s.EXIT_PASS)
