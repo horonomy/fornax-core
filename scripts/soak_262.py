@@ -606,6 +606,25 @@ def interval_stats(chunks: list[dict], interval_s: float) -> dict:
             "interval_p99_ms": max(p99s) if p99s else None}
 
 
+def _valid_latency(v: object) -> bool:
+    """None means "not measured" (handled separately); anything present must be a finite, non-negative number."""
+    if v is None:
+        return True
+    return type(v) in (int, float) and math.isfinite(v) and v >= 0  # type: ignore[arg-type]
+
+
+def standard_json(obj: object) -> object:
+    """Copy of `obj` where non-finite floats become the strings "nan"/"inf"/"-inf", so the report is standard JSON
+    (json.dumps would otherwise emit bare NaN/Infinity) and an invalid value stays visible instead of vanishing."""
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return repr(obj)
+    if isinstance(obj, dict):
+        return {k: standard_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [standard_json(v) for v in obj]
+    return obj
+
+
 def reconcile(db: Path, ledgers: list[Path], integrity_failures: int = 0) -> tuple[dict, dict]:
     """Every ledger id the load harness saw accepted must be in the store (identity, not count)."""
     # Event ids are fresh UUIDs, one ledger row per id (the load harness counts a repeated id as an integrity
@@ -622,6 +641,7 @@ def reconcile(db: Path, ledgers: list[Path], integrity_failures: int = 0) -> tup
     outcomes: dict[str, str] = {}
     lat: list[float] = []
     late_unmeasured: set[str] = set()
+    invalid_latency: set[str] = set()
     for i, distinct in rows_by_id.items():
         if len(distinct) > 1:
             continue
@@ -629,11 +649,15 @@ def reconcile(db: Path, ledgers: list[Path], integrity_failures: int = 0) -> tup
         outcome = r["outcome"]
         outcomes[i] = outcome
         # "late" events committed past the timeout: they are the slowest, so they must count toward p99.
-        if outcome in ("within_budget", "late") and r.get("latency_ms") is not None:
+        if outcome in ("within_budget", "late") and not _valid_latency(r.get("latency_ms")):
+            # A present but non-finite, negative or non-numeric latency is invalid measured data: unresolved
+            # evidence counted as loss (FAIL), kept out of the percentiles. Never skipped into a PASS.
+            invalid_latency.add(i)
+        elif outcome in ("within_budget", "late") and r.get("latency_ms") is not None:
             lat.append(float(r["latency_ms"]))
         elif outcome == "late":
             late_unmeasured.add(i)  # durable but found only at reconciliation: latency unknown
-    unresolved = (integrity_failures + len(contradictory)
+    unresolved = (integrity_failures + len(contradictory) + len(invalid_latency)
                   + sum(1 for o in outcomes.values() if o == "unresolved_miss"))
     not_admitted = {"submit_error", "refused_at_connect", "write_failed"}
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
@@ -646,7 +670,7 @@ def reconcile(db: Path, ledgers: list[Path], integrity_failures: int = 0) -> tup
     submit_errors = sum(1 for o in outcomes.values() if o in not_admitted)
     committed = len(accepted & in_store)
     totals = {"submitted": len(outcomes) + len(contradictory), "committed": committed, "submit_errors": submit_errors,
-              "contradictory_duplicate_ids": len(contradictory),
+              "contradictory_duplicate_ids": len(contradictory), "invalid_latency_ids": len(invalid_latency),
               "missing_in_store": len(missing), "lost": sum(1 for o in outcomes.values() if o == "lost"),
               "late_unmeasured": len(late_unmeasured),
               "p50_ms": percentile(lat, 50), "p99_ms": percentile(lat, 99), "max_ms": max(lat) if lat else None}
@@ -694,7 +718,7 @@ def main(argv: list[str] | None = None) -> int:
            "identity_check": compare_identity(identity_start, identity_end),
            "parameters": params, "thresholds": results, **result}
     a.out_dir.mkdir(parents=True, exist_ok=True)
-    (a.out_dir / "soak-report.json").write_text(json.dumps(rep, indent=2) + "\n")
+    (a.out_dir / "soak-report.json").write_text(json.dumps(standard_json(rep), indent=2, allow_nan=False) + "\n")
     (a.out_dir / "soak-report.md").write_text(render_markdown(rep))
     print(f"{rep['verdict']}: report in {a.out_dir}")
     return code
