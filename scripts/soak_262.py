@@ -245,12 +245,35 @@ def render_markdown(rep: dict) -> str:
     for r in rep["thresholds"]:
         L.append(f"| {r['name']} | {r['status']} | {r['observed']} | {r['limit']} |")
     L += ["", "## Per-interval samples", "",
-          "| t (s) | rss_kb | fds | threads | wal_B | db_B | accepted | delivered | eps | p50 ms | p99 ms |",
-          "|---|---|---|---|---|---|---|---|---|---|---|"]
+          "| t (s) | rss_kb | fds | threads | wal_B | db_B | accepted | delivered (within budget) | late | eps "
+          "| median of chunk p50 (ms) | max of chunk p99 (ms) |",
+          "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for s in rep["samples"]:
-        L.append("| " + " | ".join(str(s.get(k)) for k in (
-            "t_s", "rss_kb", "fds", "threads", "wal_bytes", "db_bytes",
-            "interval_accepted", "interval_delivered", "interval_eps", "interval_p50_ms", "interval_p99_ms")) + " |")
+        cells = [str(s.get(k)) for k in ("t_s", "rss_kb", "fds", "threads", "wal_bytes", "db_bytes",
+                                         "interval_accepted", "interval_delivered", "interval_late_committed",
+                                         "interval_eps")]
+        cells += ["n/a" if s.get(k) is None else str(s[k]) for k in ("interval_p50_ms", "interval_p99_ms")]
+        L.append("| " + " | ".join(cells) + " |")
+    L += ["", "The two latency columns are the median of the per-chunk p50 and the maximum of the per-chunk p99 "
+          "(each chunk's percentile is over its own within-budget events). They are NOT percentiles pooled over "
+          "all events: chunks are weighted equally whatever their size. JSON keys `interval_p50_ms` / "
+          "`interval_p99_ms` carry these values. n/a = no chunk in the interval had a within-budget latency; late "
+          "events are counted in `late` and are not in `delivered`. `accepted` is the harness's per-chunk "
+          "`submitted`: events the socket accepted (refused or write-failed events are not in it), whereas "
+          "`submitted` in Totals counts every ledger id including submit errors. Run-level p50/p99/max in "
+          "Totals are pooled only over ledger events with a measured latency (within_budget, or late with a "
+          "non-null latency); lost, not-admitted, unresolved and late-without-latency events are excluded."]
+    tail = rep.get("tail_interval")
+    if tail:
+        L += ["", "## Final partial interval", "",
+              "Chunks that finished after the last sample tick. Not a sample: no resource observation, not used "
+              "for growth; eps is over the elapsed time shown.", "",
+              "| t (s) | elapsed (s) | accepted | delivered (within budget) | late | eps "
+              "| median of chunk p50 (ms) | max of chunk p99 (ms) |",
+              "|---|---|---|---|---|---|---|---|",
+              "| " + " | ".join("n/a" if tail.get(k) is None else str(tail[k]) for k in (
+                  "t_s", "elapsed_s", "interval_accepted", "interval_delivered", "interval_late_committed",
+                  "interval_eps", "interval_p50_ms", "interval_p99_ms")) + " |"]
     if rep.get("notes"):
         L += ["", "## Notes", ""] + [f"- {n}" for n in rep["notes"]]
     return "\n".join(L) + "\n"
@@ -384,8 +407,10 @@ class Run:
             self.daemon = subprocess.Popen([str(self.a.daemon)], env=env, stdout=log, stderr=log,
                                            stdin=subprocess.DEVNULL)
         sock = self.home / "fornax.sock"
-        deadline = time.time() + 30
-        while time.time() < deadline:
+        # Deadlines and elapsed time use the monotonic clock: a wall-clock step (NTP, manual change, VM resume)
+        # must neither end a run early nor extend it. Wall time is used only for the UTC metadata.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
             if self.daemon.poll() is not None:
                 raise RunError(f"daemon exited early with code {self.daemon.returncode}")
             if sock.exists():
@@ -416,33 +441,34 @@ class Run:
         self.start_daemon()
         assert self.home is not None and self.daemon is not None
         pid = self.daemon.pid
-        t0 = time.time()
+        t0 = time.monotonic()
         end = t0 + a.duration_s
         samples: list[dict] = []
         ledgers: list[Path] = []
         chunk_idx, led, res, chunk_started = 0, None, None, 0.0
         interval_chunks: list[dict] = []
         next_sample = t0 + a.sample_interval_s
+        last_sample_at = t0
         next_chunk_at = t0
         notes: list[str] = []
         integrity_failures = 0
 
+        skipped_ticks = 0
+        merged_ticks = 0
+
         def take_sample(now: float) -> None:
+            nonlocal last_sample_at
+            window = now - last_sample_at   # the time this sample really covers, not the nominal interval
+            last_sample_at = now
             s = {"t_s": round(now - t0, 1), **sample_pid(pid),
                  "wal_bytes": file_size(self.home / "fornax.db-wal"),
                  "db_bytes": file_size(self.home / "fornax.db")}
-            acc = sum(c["submitted"] for c in interval_chunks)
-            dlv = sum(c["committed"] for c in interval_chunks)
-            interval = a.sample_interval_s
-            s.update(interval_accepted=acc, interval_delivered=dlv, interval_eps=round(dlv / interval, 2),
-                     interval_p50_ms=(statistics.median([c["p50_ms"] for c in interval_chunks])
-                                      if interval_chunks else None),
-                     interval_p99_ms=(max(c["p99_ms"] for c in interval_chunks) if interval_chunks else None))
+            s.update(interval_stats(interval_chunks, window))
             interval_chunks.clear()
             samples.append(s)
 
         while True:
-            now = time.time()
+            now = time.monotonic()
             if self.daemon.poll() is not None:
                 raise RunError(f"daemon died during the run (exit {self.daemon.returncode})")
             if self.child is not None and self.child.poll() is not None:
@@ -464,11 +490,40 @@ class Run:
                 led, res = self.launch_chunk(chunk_idx)
             if now >= next_sample:
                 take_sample(now)
-                next_sample += a.sample_interval_s
+                # A late sample must not be followed by a near-empty one: that cluster would inflate the sample
+                # count (--min-samples) and growth data. If the next grid tick would give a window shorter than
+                # half an interval (this covers every missed tick and a sample taken just before the next one),
+                # re-anchor one full interval after this sample instead. On time, the grid is unchanged and no
+                # observation is invented. `missed` counts only ticks the loop really passed over; a tick merely
+                # too close to this sample is counted separately.
+                grid_next = next_sample + a.sample_interval_s
+                if grid_next - now < a.sample_interval_s / 2:
+                    missed = int((now - next_sample) // a.sample_interval_s)
+                    skipped_ticks += missed
+                    merged_ticks += 1 if missed == 0 else 0
+                    next_sample = now + a.sample_interval_s
+                else:
+                    next_sample = grid_next
             if now >= end and self.child is None:
                 break
             time.sleep(0.05)
-        actual = time.time() - t0
+        actual = time.monotonic() - t0
+        # Chunks that finished after the last sample tick (the run ended or stopped early between ticks) were
+        # accounted in the ledgers but never reached an interval row. Report them once as a separate final
+        # partial interval, over the time it really covered: it is NOT a sample (no resource observation, so no
+        # growth data point) and its eps is not diluted by the full sample interval.
+        tail_interval = None
+        if interval_chunks:
+            elapsed = max(0.0, t0 + actual - last_sample_at)
+            tail_interval = {"t_s": round(actual, 1), "elapsed_s": round(elapsed, 2),
+                             **interval_stats(interval_chunks, elapsed)}
+            interval_chunks.clear()
+        if skipped_ticks:
+            notes.append(f"{skipped_ticks} sample tick(s) were missed (the run loop stalled) and skipped; no "
+                         "observation was invented for them")
+        if merged_ticks:
+            notes.append(f"{merged_ticks} sample tick(s) fell within half an interval of the previous sample and "
+                         "were merged into it; no observation was invented for them")
         if len(samples) < a.min_samples:
             notes.append(f"only {len(samples)} samples (< --min-samples {a.min_samples}): growth thresholds not evaluable")
         # Stop the daemon cleanly, then reconcile ledgers against the store read-only.
@@ -479,7 +534,8 @@ class Run:
             notes.append(f"{totals['late_unmeasured']} durable late event(s) have no measured latency: "
                          "p99/max cover only the measured events")
         totals["throughput_eps"] = round(totals["committed"] / actual, 2) if actual else None
-        return {"samples": samples, "totals": totals, "loss": loss, "actual_duration_s": actual, "notes": notes}
+        return {"samples": samples, "tail_interval": tail_interval, "totals": totals, "loss": loss,
+                "actual_duration_s": actual, "notes": notes}
 
     def _stop_daemon(self) -> tuple[bool, str]:
         """SIGTERM the daemon. Clean only if it exits with status 0 within 30 s: the daemon handles SIGTERM
@@ -498,9 +554,35 @@ class Run:
 
 
 def _chunk_summary(res: Path) -> dict:
+    """One load-harness chunk. `committed` is the within-budget count and the percentiles are computed over exactly
+    those events; the harness reports 0.0 when there are none, which is a placeholder, not a measurement. So the
+    latencies are None unless at least one within-budget event exists (a measured 0.0 stays 0.0). Late events are
+    counted separately (`late`)."""
     d = json.loads(res.read_text())
-    return {"submitted": d.get("submitted", 0), "committed": d.get("committed", 0),
-            "p50_ms": d.get("p50_ms") or 0.0, "p99_ms": d.get("p99_ms") or 0.0}
+    committed = d.get("committed", 0)
+
+    def measured(key: str) -> float | None:
+        v = d.get(key)
+        return float(v) if committed > 0 and v is not None else None
+
+    return {"submitted": d.get("submitted", 0), "committed": committed, "late": d.get("late_committed", 0),
+            "p50_ms": measured("p50_ms"), "p99_ms": measured("p99_ms")}
+
+
+def interval_stats(chunks: list[dict], interval_s: float) -> dict:
+    """Per-sample interval figures from chunk summaries. `interval_p50_ms` is the MEDIAN of the per-chunk p50 and
+    `interval_p99_ms` the MAX of the per-chunk p99: not percentiles pooled over all events, so chunks of unequal
+    size weigh the same (the JSON keys keep their names for compatibility; the report labels say what they are).
+    Chunks without a measured latency add to the counts but never to these (None when no chunk in the interval
+    measured one): no 0.0 placeholder drags the median."""
+    delivered = sum(c["committed"] for c in chunks)
+    p50s = [c["p50_ms"] for c in chunks if c["p50_ms"] is not None]
+    p99s = [c["p99_ms"] for c in chunks if c["p99_ms"] is not None]
+    return {"interval_accepted": sum(c["submitted"] for c in chunks), "interval_delivered": delivered,
+            "interval_late_committed": sum(c.get("late", 0) for c in chunks),
+            "interval_eps": round(delivered / interval_s, 2) if interval_s > 0 else None,
+            "interval_p50_ms": statistics.median(p50s) if p50s else None,
+            "interval_p99_ms": max(p99s) if p99s else None}
 
 
 def reconcile(db: Path, ledgers: list[Path], integrity_failures: int = 0) -> tuple[dict, dict]:
