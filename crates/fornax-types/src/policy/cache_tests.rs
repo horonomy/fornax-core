@@ -278,7 +278,8 @@ fn t55_invalid_bundle_never_replaces_last_known_good() {
     );
 
     // Sub-case: expired at submission time.
-    let far_future = now + Duration::days(400);
+    // Past the bundle's 2099 expires_at, so this stays "expired" regardless of today's date.
+    let far_future: DateTime<Utc> = "2100-01-01T00:00:00Z".parse().unwrap();
     let (state_after, outcome) = apply_bundle(&state_before, &good_envelope, &trust, far_future);
     assert!(matches!(
         outcome,
