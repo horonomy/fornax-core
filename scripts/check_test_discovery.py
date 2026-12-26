@@ -26,7 +26,8 @@ KNOWN_UNEXECUTED = {
     "scripts/test_soak_262.py": "no workflow runs it (FX04-I04 / FORNX-262 soak evaluator tests)",
     "scripts/test_check_test_discovery.py": "this checker's own tests; no workflow runs them yet (ci.yml edit held)",
     "scripts/test_workspace_exact_pins.py": "FORNX-516 T01 offline check; no workflow runs it yet (ci.yml edit held)",
-    "tests/release-readiness/release_readiness.bats": "FORNX-516 T02/T03 cases; no workflow runs it yet (ci.yml edit held)",
+    "tests/release-readiness/release_readiness.bats": "FORNX-234 fixture tests; no workflow runs it (FX04-I04)",
+    "tests/release-readiness/release_readiness_signoff_binding.bats": "FORNX-516 T02/T03 cases; no workflow runs it yet (ci.yml edit held)",
     "tests/release-execute/release_execute.bats": "FX04-I04: release script tests are in no workflow (FORNX-516 T04)",
     "tests/release-post-verify/release_post_verify.bats": "FX04-I04: release script tests are in no workflow",
 }

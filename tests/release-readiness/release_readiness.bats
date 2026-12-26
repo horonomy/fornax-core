@@ -1,142 +1,163 @@
 #!/usr/bin/env bats
-# Tests for scripts/release-readiness.sh (FORNX-516 FX04-T02 / FX04-T03 offline part).
+# Negative-path and happy-path tests for scripts/release-readiness.sh (FORNX-234).
 #
-# Fixture mode only: --evidence-dir and --repo-fixture-dir replace Jira and `gh api`, so no network,
-# GitHub, Jira or git remote is touched. Every case runs the real production script.
-#
-# NOT covered here (needs a policy decision or a workflow change, see FORNX-516 notes):
-#   - empty/partial `applies_to_repos` rejection (FX04-T02 steps 1 and 4), and
-#   - CI check status of the pinned commit (FX04-T03): the script has no such input today.
-# The first is recorded below as a skipped POLICY-PENDING test plus a test that pins today's behavior.
+# All cases run against local fixtures (tests/release-readiness/fixtures/<case>/)
+# via --evidence-dir and --repo-fixture-dir, so no live gh/Jira calls happen here.
 
 setup() {
   SCRIPT="${BATS_TEST_DIRNAME}/../../scripts/release-readiness.sh"
-  D="$(mktemp -d)"
-  mkdir -p "$D/ev" "$D/repo"
-  CORE_SHA="aaaaaaa1111111111111111111111111111111aa"
-  CLOUD_SHA="bbbbbbb2222222222222222222222222222222bb"
-  printf '{"commit_exists":true,"compare_status":"identical"}' >"$D/repo/horonomy__fornax-core.json"
-  printf '{"commit_exists":true,"compare_status":"behind"}' >"$D/repo/horonomy__fornax-cloud.json"
-  write_manifest '["fornax-core","fornax-cloud"]' "$CORE_SHA" "$CLOUD_SHA"
-  for gate_key in QA-1 SEC-1 DOC-1 STG-1; do
-    write_ticket "$gate_key" "done" "Done" "Signed off v0.0.9 core ${CORE_SHA:0:7} cloud ${CLOUD_SHA:0:7}"
-  done
+  FIXTURES="${BATS_TEST_DIRNAME}/fixtures"
 }
 
-teardown() { rm -rf "$D"; }
-
-# write_manifest <applies_to_repos json> <core sha> <cloud sha>
-write_manifest() {
-  cat >"$D/manifest.json" <<JSON
-{"version":"v0.0.9","repos":[
- {"owner":"horonomy","name":"fornax-core","sha":"$2","publishes_artifact":false},
- {"owner":"horonomy","name":"fornax-cloud","sha":"$3","publishes_artifact":false}],
- "evidence":[
- {"gate":"qa","jira_key":"QA-1","applies_to_repos":$1},
- {"gate":"security","jira_key":"SEC-1","applies_to_repos":$1},
- {"gate":"docs","jira_key":"DOC-1","applies_to_repos":$1},
- {"gate":"stage","jira_key":"STG-1","applies_to_repos":$1}]}
-JSON
+run_case() {
+  local case_name="$1"
+  run bash "$SCRIPT" "${FIXTURES}/${case_name}/manifest.json" \
+    --evidence-dir "${FIXTURES}/${case_name}/evidence" \
+    --repo-fixture-dir "${FIXTURES}/${case_name}/repos"
 }
 
-# write_ticket <key> <status_category> <status_name> <text>
-write_ticket() {
-  jq -n --arg k "$1" --arg c "$2" --arg n "$3" --arg t "$4" \
-    '{key:$k,exists:true,status_category:$c,status_name:$n,text:$t}' >"$D/ev/$1.json"
+# Like run_case, but also pins this-repo identity and a fixture Cargo.toml so
+# the workspace-version anti-drift check (HORO-1609) is exercised
+# deterministically, independent of the ambient git remote / real Cargo.toml.
+run_case_version() {
+  local case_name="$1"
+  run bash "$SCRIPT" "${FIXTURES}/${case_name}/manifest.json" \
+    --evidence-dir "${FIXTURES}/${case_name}/evidence" \
+    --repo-fixture-dir "${FIXTURES}/${case_name}/repos" \
+    --cargo-toml "${FIXTURES}/${case_name}/workspace-cargo.toml" \
+    --changelog "${FIXTURES}/${case_name}/CHANGELOG.md" \
+    --release-notes "${FIXTURES}/${case_name}/release-notes.md" \
+    --this-repo-owner horonomy \
+    --this-repo-name fornax-core
 }
 
-run_gate() {
-  run "$SCRIPT" "$D/manifest.json" --evidence-dir "$D/ev" --repo-fixture-dir "$D/repo" \
-    --this-repo-owner horonomy --this-repo-name fornax-core
-}
-
-check_status() { jq -r --arg n "$1" '.checks[] | select(.name == $n) | .status' <<<"$output"; }
-check_detail() { jq -r --arg n "$1" '.checks[] | select(.name == $n) | .detail' <<<"$output"; }
-
-@test "bound sign-off naming both candidate SHAs passes" {
-  run_gate
+@test "happy path: all real, all Done, all consistent -> ready true, exit 0" {
+  run_case happy
   [ "$status" -eq 0 ]
-  [ "$(jq -r .ready <<<"$output")" = "true" ]
-  [ "$(check_status evidence.qa.QA-1.candidate_reference)" = "pass" ]
+  ready="$(echo "$output" | jq -r '.ready')"
+  [ "$ready" = "true" ]
+  fails="$(echo "$output" | jq '[.checks[] | select(.status=="fail")] | length')"
+  [ "$fails" -eq 0 ]
 }
 
-@test "changing the candidate commit makes the old sign-off fail and names the repo" {
-  write_manifest '["fornax-core","fornax-cloud"]' "ccccccc3333333333333333333333333333333cc" "$CLOUD_SHA"
-  run_gate
+@test "missing sign-off ticket key in manifest -> fails closed, exit 1" {
+  run_case missing_ticket
   [ "$status" -eq 1 ]
-  [ "$(jq -r .ready <<<"$output")" = "false" ]
-  [ "$(check_status evidence.qa.QA-1.candidate_reference)" = "fail" ]
-  [[ "$(check_detail evidence.qa.QA-1.candidate_reference)" == *"fornax-core (expected sha prefix ccccccc)"* ]]
+  ready="$(echo "$output" | jq -r '.ready')"
+  [ "$ready" = "false" ]
+  echo "$output" | jq -e '.checks[] | select(.name=="evidence.security.PROJ-2.exists" and .status=="fail")'
 }
 
-@test "a sign-off that names only one of the bound repos fails for the other" {
-  write_ticket QA-1 done Done "Signed off v0.0.9 core ${CORE_SHA:0:7} only"
-  run_gate
+@test "referenced ticket is not Done -> fails closed, exit 1" {
+  run_case ticket_not_done
   [ "$status" -eq 1 ]
-  [[ "$(check_detail evidence.qa.QA-1.candidate_reference)" == *"fornax-cloud (expected sha prefix bbbbbbb)"* ]]
-  [ "$(check_status evidence.security.SEC-1.candidate_reference)" = "pass" ]
+  echo "$output" | jq -e '.checks[] | select(.name=="evidence.qa.PROJ-1.done" and .status=="fail")'
 }
 
-@test "binding to a repo that is not in the manifest fails" {
-  write_manifest '["fornax-core","fornax-ghost"]' "$CORE_SHA" "$CLOUD_SHA"
-  run_gate
+@test "SHA does not exist on target repo -> fails closed, exit 1" {
+  run_case sha_not_found
   [ "$status" -eq 1 ]
-  [[ "$(check_detail evidence.qa.QA-1.candidate_reference)" == *"fornax-ghost (unknown repo in manifest)"* ]]
+  echo "$output" | jq -e '.checks[] | select(.name=="repo.acme/widget.sha_exists" and .status=="fail")'
 }
 
-@test "a ticket that is not Done fails the gate" {
-  write_ticket SEC-1 indeterminate "In Progress" "v0.0.9 ${CORE_SHA:0:7} ${CLOUD_SHA:0:7}"
-  run_gate
+@test "SHA is real but not on main -> fails closed, exit 1" {
+  run_case sha_not_on_main
   [ "$status" -eq 1 ]
-  [ "$(check_status evidence.security.SEC-1.done)" = "fail" ]
+  echo "$output" | jq -e '.checks[] | select(.name=="repo.acme/widget.sha_on_main" and .status=="fail")'
 }
 
-@test "a recorded BLOCK verdict fails even when the ticket is Done and bound" {
-  write_ticket QA-1 done Done "Verdict: BLOCK v0.0.9 ${CORE_SHA:0:7} ${CLOUD_SHA:0:7}"
-  run_gate
+@test "stale SHA vs sign-off comment (candidate mutation) -> fails closed, exit 1" {
+  run_case stale_signoff
   [ "$status" -eq 1 ]
-  [ "$(check_status evidence.qa.QA-1.not_blocked)" = "fail" ]
+  echo "$output" | jq -e '.checks[] | select(.name=="evidence.security.PROJ-2.candidate_reference" and .status=="fail")'
 }
 
-@test "a missing evidence ticket fails closed" {
-  rm "$D/ev/STG-1.json"
-  run_gate
+@test "BLOCK verdict in sign-off ticket -> fails closed even though Done, exit 1" {
+  run_case block_verdict
   [ "$status" -eq 1 ]
-  [ "$(check_status evidence.stage.STG-1.exists)" = "fail" ]
+  echo "$output" | jq -e '.checks[] | select(.name=="evidence.security.PROJ-2.done" and .status=="pass")'
+  echo "$output" | jq -e '.checks[] | select(.name=="evidence.security.PROJ-2.not_blocked" and .status=="fail")'
 }
 
-@test "a missing required gate fails the presence check" {
-  jq 'del(.evidence[] | select(.gate == "docs"))' "$D/manifest.json" >"$D/m2.json" && mv "$D/m2.json" "$D/manifest.json"
-  run_gate
+@test "manifest missing a required gate entirely -> fails closed, exit 1" {
+  run_case missing_gate
   [ "$status" -eq 1 ]
-  [[ "$(check_detail manifest.gates.presence)" == *"docs"* ]]
+  echo "$output" | jq -e '.checks[] | select(.name=="manifest.gates.presence" and .status=="fail" and (.detail | contains("docs")))'
 }
 
-@test "a pinned commit that is not an ancestor of main fails; a missing commit fails" {
-  printf '{"commit_exists":true,"compare_status":"diverged"}' >"$D/repo/horonomy__fornax-core.json"
-  run_gate
+@test "referenced Jira ticket does not exist -> fails closed, exit 1" {
+  run_case ticket_does_not_exist
   [ "$status" -eq 1 ]
-  [ "$(check_status repo.horonomy/fornax-core.sha_on_main)" = "fail" ]
-  printf '{"commit_exists":false,"compare_status":"error"}' >"$D/repo/horonomy__fornax-core.json"
-  run_gate
-  [ "$status" -eq 1 ]
-  [ "$(check_status repo.horonomy/fornax-core.sha_exists)" = "fail" ]
+  echo "$output" | jq -e '.checks[] | select(.name=="evidence.docs.PROJ-3.exists" and .status=="fail")'
 }
 
-@test "EXISTING BEHAVIOR (FX04-I02): empty applies_to_repos is satisfied by the version string alone" {
-  write_manifest '[]' "ccccccc3333333333333333333333333333333cc" "$CLOUD_SHA"
-  for k in QA-1 SEC-1 DOC-1 STG-1; do write_ticket "$k" done Done "Approved v0.0.9"; done
-  run_gate
-  # Pins today's weakness: a different commit passes on version text alone. If this test starts failing the
-  # gate was tightened; replace it with the POLICY-PENDING test below.
+@test "manifest is not valid JSON -> fails closed, exit 1" {
+  tmp="$(mktemp -d)"
+  echo "not json" > "$tmp/manifest.json"
+  mkdir -p "$tmp/evidence"
+  run bash "$SCRIPT" "$tmp/manifest.json" --evidence-dir "$tmp/evidence"
+  [ "$status" -eq 1 ]
+  ready="$(echo "$output" | jq -r '.ready')"
+  [ "$ready" = "false" ]
+  rm -rf "$tmp"
+}
+
+@test "usage error when manifest arg is missing" {
+  run bash "$SCRIPT" --evidence-dir "${FIXTURES}/happy/evidence"
+  [ "$status" -eq 2 ]
+}
+
+@test "docs gate is scoped to the exact-version ticket the manifest names, not any cross-cutting epic it mentions -> ready true (FORNX-279 follow-up)" {
+  # The docs gate's evidence ticket (PROJ-5) is Done and candidate-referenced
+  # for THIS version (v1.2.3), but its own text references a separate,
+  # still-open, cross-cutting docs epic (PROJ-9) covering later versions.
+  # PROJ-9 is never named by jira_key anywhere in the manifest, so it must
+  # never be consulted -- an unfinished cross-version epic must not block an
+  # otherwise-complete release just because the exact-version ticket happens
+  # to mention it in passing.
+  run_case docs_gate_scoped_to_exact_version
   [ "$status" -eq 0 ]
-  [ "$(check_status evidence.qa.QA-1.candidate_reference)" = "pass" ]
+  ready="$(echo "$output" | jq -r '.ready')"
+  [ "$ready" = "true" ]
+  echo "$output" | jq -e '.checks[] | select(.name=="evidence.docs.PROJ-5.done" and .status=="pass")'
+  # PROJ-9 (the epic) must never appear as a check at all -- it isn't the
+  # manifest's docs jira_key, so the script has no reason to touch it.
+  epic_checks="$(echo "$output" | jq '[.checks[] | select(.name | test("PROJ-9"))] | length')"
+  [ "$epic_checks" -eq 0 ]
 }
 
-@test "POLICY PENDING (FX04-T02 steps 1 and 4): empty or one-repo applies_to_repos must fail" {
-  skip "POLICY PENDING: requiring per-repo sign-off coverage tightens the release gate (FORNX-516 excludes new gates)"
+@test "workspace version matches candidate -> ready true (HORO-1609 anti-drift)" {
+  run_case_version version_match
+  [ "$status" -eq 0 ]
+  ready="$(echo "$output" | jq -r '.ready')"
+  [ "$ready" = "true" ]
+  echo "$output" | jq -e '.checks[] | select(.name=="repo.horonomy/fornax-core.workspace_version_matches_candidate" and .status=="pass")'
 }
 
-@test "POLICY PENDING (FX04-T03): the gate must reject a pinned commit whose required checks failed, skipped or are absent" {
-  skip "POLICY PENDING: release-readiness.sh takes no check-status input today; adding one is a gate change"
+@test "workspace version drifted from candidate -> fails closed, exit 1 (HORO-1609 anti-drift)" {
+  run_case_version version_mismatch
+  [ "$status" -eq 1 ]
+  ready="$(echo "$output" | jq -r '.ready')"
+  [ "$ready" = "false" ]
+  echo "$output" | jq -e '.checks[] | select(.name=="repo.horonomy/fornax-core.workspace_version_matches_candidate" and .status=="fail" and (.detail | test("0.0.1")) and (.detail | test("v0.0.8")))'
 }
+
+@test "CHANGELOG has the candidate section and release notes exist -> both checks pass (FORNX-461)" {
+  run_case_version version_match
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.checks[] | select(.name=="repo.horonomy/fornax-core.changelog_has_candidate_section" and .status=="pass")'
+  echo "$output" | jq -e '.checks[] | select(.name=="repo.horonomy/fornax-core.release_notes_exist" and .status=="pass")'
+}
+
+@test "CHANGELOG still has only [Unreleased] for the candidate -> fails closed, exit 1 (FORNX-461)" {
+  run_case_version changelog_missing_section
+  [ "$status" -eq 1 ]
+  echo "$output" | jq -e '.checks[] | select(.name=="repo.horonomy/fornax-core.changelog_has_candidate_section" and .status=="fail" and (.detail | test("promote")))'
+}
+
+@test "release notes file missing -> fails closed, exit 1 (FORNX-461)" {
+  run_case_version release_notes_missing
+  [ "$status" -eq 1 ]
+  echo "$output" | jq -e '.checks[] | select(.name=="repo.horonomy/fornax-core.release_notes_exist" and .status=="fail")'
+}
+
