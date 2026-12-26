@@ -567,6 +567,98 @@ class Reconcile(unittest.TestCase):
         self.assertEqual(loss["unresolved_misses"], 0)
         self.assertEqual(totals["max_ms"], 5.0)
 
+
+    def _evaluate(self, rows, limit):
+        with tempfile.TemporaryDirectory() as d:
+            totals, loss = s.reconcile(self._db(d, [r["id"] for r in rows]), [self._ledger(d, rows)])
+        thr = {**THR_NONE, "max_p99_ms": limit}
+        res = s.evaluate_thresholds(samples([1000] * 10), loss, totals["p99_ms"], thr, 5,
+                                    late_unmeasured=totals["late_unmeasured"])
+        return totals, loss, by_name(res), s.exit_code_for(res)
+
+    def test_late_event_without_latency_is_not_a_p99_pass_in_either_order(self):
+        ok = {"id": "a", "outcome": "within_budget", "latency_ms": 1.0}
+        late_null = {"id": "b", "outcome": "late", "latency_ms": None}
+        late_absent = {"id": "b", "outcome": "late"}
+        for name, rows in {"ok,null": [ok, late_null], "null,ok": [late_null, ok],
+                           "ok,absent": [ok, late_absent], "absent,ok": [late_absent, ok]}.items():
+            with self.subTest(rows=name):
+                totals, loss, res, code = self._evaluate(rows, 10)
+                self.assertEqual((totals["late_unmeasured"], totals["p99_ms"]), (1, 1.0))
+                # nothing invented: only the one measured latency feeds the statistics
+                self.assertEqual((totals["p50_ms"], totals["max_ms"]), (1.0, 1.0))
+                self.assertEqual(res["p99_ms"]["status"], "NOT_EVALUATED")
+                self.assertEqual(code, s.EXIT_BREACH)
+                # durable events are not loss
+                self.assertEqual(res["zero_loss"]["status"], "PASS")
+                self.assertEqual(loss, {"lost": 0, "missing_in_store": 0, "unresolved_misses": 0})
+
+    def test_unordered_p99_values_still_fail_closed(self):
+        nan = float("nan")
+        no_loss = {"lost": 0, "missing_in_store": 0, "unresolved_misses": 0}
+        cases = {"finite p99, nan limit": (1.0, nan), "nan p99, finite limit": (nan, 10.0),
+                 "nan p99, nan limit": (nan, nan)}
+        for name, (p99, lim) in cases.items():
+            for unmeasured in (0, 1):
+                with self.subTest(case=name, late_unmeasured=unmeasured):
+                    r = by_name(s.evaluate_thresholds(samples([1000] * 10), no_loss, p99,
+                                                      {**THR_NONE, "max_p99_ms": lim}, 5,
+                                                      late_unmeasured=unmeasured))
+                    self.assertEqual(r["p99_ms"]["status"], "FAIL")
+                    self.assertEqual(s.exit_code_for(list(r.values())), s.EXIT_BREACH)
+
+    def test_late_unmeasured_is_keyword_only_and_totals_stays_positional(self):
+        # Integration of two contracts: main takes `totals` as the 6th positional argument, and the late-event
+        # count is keyword-only. A non-dict 6th positional (e.g. an int count) is refused instead of being
+        # silently reinterpreted; a dict is the totals; a 7th positional is refused.
+        no_loss = {"lost": 0, "missing_in_store": 0, "unresolved_misses": 0}
+        thr = {**THR_NONE, "max_p99_ms": 10}
+        five = s.evaluate_thresholds(samples([1000] * 10), no_loss, 1.0, thr, 5)
+        self.assertEqual(by_name(five)["p99_ms"]["status"], "PASS")
+        named = s.evaluate_thresholds(samples([1000] * 10), no_loss, 1.0, thr, 5, late_unmeasured=2)
+        self.assertEqual(by_name(named)["p99_ms"]["status"], "NOT_EVALUATED")
+        for ambiguous in (2, "5", [1]):
+            with self.subTest(sixth=ambiguous), self.assertRaises(TypeError):
+                s.evaluate_thresholds(samples([1000] * 10), no_loss, 1.0, thr, 5, ambiguous)
+        with self.assertRaises(TypeError):
+            s.evaluate_thresholds(samples([1000] * 10), no_loss, 1.0, thr, 5, {"committed": 5}, 2)
+        both = by_name(s.evaluate_thresholds(samples([1000] * 10), no_loss, 1.0, thr, 5, {"committed": 5},
+                                             late_unmeasured=2))
+        self.assertEqual(both["events_delivered"]["status"], "PASS")
+        self.assertEqual(both["p99_ms"]["status"], "NOT_EVALUATED")
+
+    def test_late_unmeasured_with_duplicate_rows_counts_once_and_contradictions_are_excluded(self):
+        # Combined semantics of duplicate-id handling and unmeasured-late counting.
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        late = {"id": "a", "outcome": "late", "latency_ms": None}
+        ledger = self._ledger(d, (
+            late, late,                                                    # identical duplicate: one event
+            {"id": "b", "outcome": "late", "latency_ms": None},
+            {"id": "b", "outcome": "late", "latency_ms": 900.0},           # contradictory: unresolved, not late
+            {"id": "c", "outcome": "late", "latency_ms": 1500.0}))
+        db = self._db(d, ["a", "b", "c"])
+        totals, loss = s.reconcile(db, [ledger])
+        self.assertEqual(totals["late_unmeasured"], 1)                     # only "a", once
+        self.assertEqual(totals["contradictory_duplicate_ids"], 1)
+        self.assertEqual(loss["unresolved_misses"], 1)                     # "b" fails closed as loss
+        self.assertEqual(totals["p99_ms"], 1500.0)                         # "b" excluded from the latency metrics
+
+    def test_known_breach_stays_a_fail_and_other_controls(self):
+        ok = {"id": "a", "outcome": "within_budget", "latency_ms": 20.0}
+        late_null = {"id": "b", "outcome": "late", "latency_ms": None}
+        _, _, res, code = self._evaluate([ok, late_null], 10)
+        self.assertEqual(res["p99_ms"]["status"], "FAIL")      # measured 20 ms > 10: not masked as NOT_EVALUATED
+        self.assertEqual(code, s.EXIT_BREACH)
+        # no threshold set: stays not_set, the run is not failed for the missing latency, the count is visible
+        totals, _, res, code = self._evaluate([{"id": "a", "outcome": "within_budget", "latency_ms": 1.0}, late_null], None)
+        self.assertEqual(res["p99_ms"]["status"], "not_set")
+        self.assertEqual((code, totals["late_unmeasured"]), (s.EXIT_PASS, 1))
+        # fully observed: a measured late event within the limit and plain events still PASS
+        measured = {"id": "b", "outcome": "late", "latency_ms": 5.0}
+        totals, _, res, code = self._evaluate([{"id": "a", "outcome": "within_budget", "latency_ms": 1.0}, measured], 10)
+        self.assertEqual((res["p99_ms"]["status"], code, totals["late_unmeasured"]), ("PASS", s.EXIT_PASS, 0))
+
     def test_missing_event_is_loss_and_unadmitted_is_not(self):
         with tempfile.TemporaryDirectory() as d:
             rows = [{"id": "a", "outcome": "within_budget", "latency_ms": 1.0},
