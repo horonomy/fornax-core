@@ -660,8 +660,10 @@ def reconcile(db: Path, ledgers: list[Path], integrity_failures: int = 0) -> tup
             invalid_latency.add(i)
         elif outcome in ("within_budget", "late") and r.get("latency_ms") is not None:
             lat.append(float(r["latency_ms"]))
-        elif outcome == "late":
-            late_unmeasured.add(i)  # durable but found only at reconciliation: latency unknown
+        elif outcome in ("within_budget", "late"):
+            # Durable but latency unknown (a late event found only at reconciliation, or an incomplete
+            # within_budget row): never skipped into a p99 PASS over the remaining events.
+            late_unmeasured.add(i)
     unresolved = (integrity_failures + len(contradictory) + len(invalid_latency)
                   + sum(1 for o in outcomes.values() if o == "unresolved_miss"))
     not_admitted = {"submit_error", "refused_at_connect", "write_failed"}
