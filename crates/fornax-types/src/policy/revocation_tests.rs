@@ -116,7 +116,7 @@ fn build_verified_bundle(
         sequence,
         issued_at: "2026-01-01T00:00:00Z".to_string(),
         not_before: "2026-01-01T00:00:00Z".to_string(),
-        expires_at: "2027-01-01T00:00:00Z".to_string(),
+        expires_at: "2099-01-01T00:00:00Z".to_string(),
         provenance: BundleProvenance {
             issuer: "fornax-cloud-test".to_string(),
             audit_ref: None,
@@ -190,7 +190,7 @@ fn t78_revoked_bundle_still_passes_verify_bundle_but_is_rejected_at_activation()
             sequence: 1,
             issued_at: "2026-01-01T00:00:00Z".to_string(),
             not_before: "2026-01-01T00:00:00Z".to_string(),
-            expires_at: "2027-01-01T00:00:00Z".to_string(),
+            expires_at: "2099-01-01T00:00:00Z".to_string(),
             provenance: BundleProvenance {
                 issuer: "fornax-cloud-test".to_string(),
                 audit_ref: None,
@@ -486,7 +486,7 @@ fn t88_domain_separation_both_directions() {
         sequence: 1,
         issued_at: "2026-01-01T00:00:00Z".to_string(),
         not_before: "2026-01-01T00:00:00Z".to_string(),
-        expires_at: "2027-01-01T00:00:00Z".to_string(),
+        expires_at: "2099-01-01T00:00:00Z".to_string(),
         provenance: BundleProvenance {
             issuer: "fornax-cloud-test".to_string(),
             audit_ref: None,
