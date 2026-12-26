@@ -1147,7 +1147,8 @@ class FiniteMetrics(unittest.TestCase):
         good = {"id": "g1", "outcome": "within_budget", "latency_ms": 5.0}
         good2 = {"id": "g2", "outcome": "within_budget", "latency_ms": 6.0}
         for label, bad_value in (("nan", float("nan")), ("inf", float("inf")), ("-inf", float("-inf")),
-                                 ("negative", -1.0), ("string", "5"), ("bool", True)):
+                                 ("negative", -1.0), ("string", "5"), ("bool", True),
+                                 ("huge-int", 10**400)):
             bad = {"id": "bad", "outcome": "within_budget", "latency_ms": bad_value}
             for order in itertools.permutations((good, good2, bad)):
                 with self.subTest(value=label, order=[r["id"] for r in order]):
