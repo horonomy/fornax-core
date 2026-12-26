@@ -610,7 +610,12 @@ def _valid_latency(v: object) -> bool:
     """None means "not measured" (handled separately); anything present must be a finite, non-negative number."""
     if v is None:
         return True
-    return type(v) in (int, float) and math.isfinite(v) and v >= 0  # type: ignore[arg-type]
+    if type(v) not in (int, float):
+        return False
+    try:
+        return math.isfinite(v) and v >= 0  # type: ignore[arg-type]
+    except OverflowError:  # an integer too large for a float is not a usable latency
+        return False
 
 
 def standard_json(obj: object) -> object:
