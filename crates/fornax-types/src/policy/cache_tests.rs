@@ -69,7 +69,7 @@ fn make_bundle(
         sequence,
         issued_at: "2026-01-01T00:00:00Z".to_string(),
         not_before: "2026-01-01T00:00:00Z".to_string(),
-        expires_at: "2027-01-01T00:00:00Z".to_string(),
+        expires_at: "2099-01-01T00:00:00Z".to_string(),
         provenance: BundleProvenance {
             issuer: issuer.to_string(),
             audit_ref: None,
@@ -278,7 +278,8 @@ fn t55_invalid_bundle_never_replaces_last_known_good() {
     );
 
     // Sub-case: expired at submission time.
-    let far_future = now + Duration::days(400);
+    // Past the bundle's 2099 expires_at, so this stays "expired" regardless of today's date.
+    let far_future: DateTime<Utc> = "2100-01-01T00:00:00Z".parse().unwrap();
     let (state_after, outcome) = apply_bundle(&state_before, &good_envelope, &trust, far_future);
     assert!(matches!(
         outcome,
@@ -529,7 +530,7 @@ fn t63_into_bound_revisions_failure_leaves_cache_untouched() {
         sequence: 1,
         issued_at: "2026-01-01T00:00:00Z".to_string(),
         not_before: "2026-01-01T00:00:00Z".to_string(),
-        expires_at: "2027-01-01T00:00:00Z".to_string(),
+        expires_at: "2099-01-01T00:00:00Z".to_string(),
         provenance: BundleProvenance {
             issuer: "issuer-a".to_string(),
             audit_ref: None,

@@ -7410,7 +7410,7 @@ mod tests {
             sequence: 1,
             issued_at: "2026-01-01T00:00:00Z".to_string(),
             not_before: "2026-01-01T00:00:00Z".to_string(),
-            expires_at: "2027-01-01T00:00:00Z".to_string(),
+            expires_at: "2099-01-01T00:00:00Z".to_string(),
             provenance: BundleProvenance {
                 issuer: "issuer-a".to_string(),
                 audit_ref: None,

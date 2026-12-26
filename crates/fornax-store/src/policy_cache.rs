@@ -1217,7 +1217,7 @@ mod tests {
                 "k1",
                 &sk,
                 "2026-01-01T00:00:00Z",
-                "2027-01-01T00:00:00Z",
+                "2099-01-01T00:00:00Z",
             );
             let outcome = store
                 .submit_policy_bundle(&env1, &trust, now())
@@ -1332,7 +1332,7 @@ mod tests {
             .expect("activate");
 
         // Reload well past expires_at.
-        let far_future: DateTime<Utc> = "2027-01-01T00:00:00Z".parse().unwrap();
+        let far_future: DateTime<Utc> = "2100-01-01T00:00:00Z".parse().unwrap();
         let load = store
             .load_policy_cache(Some(&trust), far_future)
             .await
@@ -1364,7 +1364,7 @@ mod tests {
             "k1",
             &sk1,
             "2026-01-01T00:00:00Z",
-            "2027-01-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
         );
         let outcome1 = store
             .submit_policy_bundle(&env1, &trust1, now())
@@ -1382,7 +1382,7 @@ mod tests {
             "k2",
             &sk2,
             "2026-01-01T00:00:00Z",
-            "2027-01-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
         );
         let outcome2 = store
             .submit_policy_bundle(&env2, &trust_both, now())
@@ -1435,7 +1435,7 @@ mod tests {
             "k1",
             &sk1,
             "2026-01-01T00:00:00Z",
-            "2027-01-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
         );
         store
             .submit_policy_bundle(&env1, &trust1, now())
@@ -1450,7 +1450,7 @@ mod tests {
             "k2",
             &sk2,
             "2026-01-01T00:00:00Z",
-            "2027-01-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
         );
         store
             .submit_policy_bundle(&env2, &trust2, now())
@@ -1543,7 +1543,7 @@ mod tests {
             "k1",
             &sk,
             "2026-01-01T00:00:00Z",
-            "2027-01-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
         );
         store
             .submit_policy_bundle(&env, &trust, now())
@@ -1585,7 +1585,7 @@ mod tests {
             "k1",
             &sk,
             "2026-01-01T00:00:00Z",
-            "2027-01-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
         );
         store
             .submit_policy_bundle(&env5, &trust, now())
@@ -1599,7 +1599,7 @@ mod tests {
             "k1",
             &sk,
             "2026-01-01T00:00:00Z",
-            "2027-01-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
         );
         store
             .submit_policy_bundle(&env7, &trust, now())
@@ -1643,7 +1643,7 @@ mod tests {
             "k1",
             &sk,
             "2026-01-01T00:00:00Z",
-            "2027-01-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
         );
         let outcome = store
             .submit_policy_bundle(&env6, &trust, now())
@@ -1742,7 +1742,7 @@ mod tests {
             "k1",
             &sk,
             "2026-01-01T00:00:00Z",
-            "2027-01-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
         );
         store
             .submit_policy_bundle(&env, &trust, now())
@@ -1804,7 +1804,7 @@ mod tests {
             "k1",
             &sk,
             "2026-01-01T00:00:00Z",
-            "2027-01-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
         );
         store
             .submit_policy_bundle(&env1, &trust, now())
@@ -1830,7 +1830,7 @@ mod tests {
             "k1",
             &sk,
             "2026-01-01T00:00:00Z",
-            "2027-01-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
         );
         store
             .submit_policy_bundle(&env2, &trust, now())
@@ -1887,7 +1887,7 @@ mod tests {
             "k1",
             &sk,
             "2026-01-01T00:00:00Z",
-            "2027-01-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
         );
         store
             .submit_policy_bundle(&env1, &trust, now())
@@ -1911,7 +1911,7 @@ mod tests {
             "k1",
             &sk,
             "2026-01-01T00:00:00Z",
-            "2027-01-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
         );
         store
             .submit_policy_bundle(&env2, &trust, now())
@@ -1980,7 +1980,7 @@ mod tests {
             "k1",
             &sk,
             "2026-01-01T00:00:00Z",
-            "2027-01-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
         );
         store
             .submit_policy_bundle(&env, &trust, now())
@@ -2204,7 +2204,7 @@ mod tests {
             "k1",
             &sk,
             "2026-01-01T00:00:00Z",
-            "2027-01-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
         );
         store
             .submit_policy_bundle(&env1, &trust, now())
@@ -2228,7 +2228,7 @@ mod tests {
             "k1",
             &sk,
             "2026-01-01T00:00:00Z",
-            "2027-01-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
         );
         store
             .submit_policy_bundle(&env2, &trust, now())
