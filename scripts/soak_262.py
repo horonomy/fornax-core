@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import shutil
@@ -133,6 +134,17 @@ def growth(samples: list[dict], key: str) -> dict | None:
             "pct": ((final - base) / base * 100.0) if base else None, "max": max(vals)}
 
 
+def _loss_total(loss: dict) -> int | None:
+    """Sum of the three loss counters, or None if any is not a non-negative int (absent counts as 0)."""
+    total = 0
+    for key in ("lost", "missing_in_store", "unresolved_misses"):
+        v = loss.get(key, 0)
+        if type(v) is not int or v < 0:
+            return None
+        total += v
+    return total
+
+
 def evaluate_thresholds(samples: list[dict], loss: dict, p99_ms: float | None,
                         thr: dict, min_samples: int, totals: dict | None = None) -> list[dict]:
     """Each result: name, status in PASS/FAIL/NOT_EVALUATED/not_set, observed, limit.
@@ -140,9 +152,13 @@ def evaluate_thresholds(samples: list[dict], loss: dict, p99_ms: float | None,
     When `totals` is given, a run that delivered no event measured nothing: zero loss over zero events is
     vacuous, so `events_delivered` is NOT_EVALUATED (a breach exit), never a measured pass."""
     out: list[dict] = []
-    lost = loss.get("lost", 0) + loss.get("missing_in_store", 0) + loss.get("unresolved_misses", 0)
-    out.append({"name": "zero_loss", "status": "PASS" if lost == 0 else "FAIL",
-                "observed": lost, "limit": 0})
+    lost = _loss_total(loss)
+    if lost is None:
+        # A negative or non-integer count is a broken measurement; summing could hide a real loss.
+        out.append({"name": "zero_loss", "status": "NOT_EVALUATED", "observed": None, "limit": 0})
+    else:
+        out.append({"name": "zero_loss", "status": "PASS" if lost == 0 else "FAIL",
+                    "observed": lost, "limit": 0})
     if totals is not None:
         delivered = totals.get("committed", 0)
         out.append({"name": "events_delivered", "status": "PASS" if delivered > 0 else "NOT_EVALUATED",
@@ -167,6 +183,8 @@ def evaluate_thresholds(samples: list[dict], loss: dict, p99_ms: float | None,
         out.append({"name": "p99_ms", "status": "not_set", "observed": p99_ms, "limit": None})
     elif p99_ms is None:
         out.append({"name": "p99_ms", "status": "NOT_EVALUATED", "observed": None, "limit": lim})
+    elif not math.isfinite(p99_ms) or p99_ms < 0:
+        out.append({"name": "p99_ms", "status": "NOT_EVALUATED", "observed": p99_ms, "limit": lim})
     else:
         out.append({"name": "p99_ms", "status": "PASS" if p99_ms <= lim else "FAIL",
                     "observed": p99_ms, "limit": lim})
@@ -174,7 +192,9 @@ def evaluate_thresholds(samples: list[dict], loss: dict, p99_ms: float | None,
 
 
 def exit_code_for(results: list[dict]) -> int:
-    return EXIT_PASS if all(r["status"] in ("PASS", "not_set") for r in results) else EXIT_BREACH
+    # An empty result list evaluated nothing, so it can never be a pass.
+    ok = bool(results) and all(r["status"] in ("PASS", "not_set") for r in results)
+    return EXIT_PASS if ok else EXIT_BREACH
 
 
 def render_markdown(rep: dict) -> str:
