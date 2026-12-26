@@ -78,6 +78,16 @@ fn load_from_path(path: &Path) -> Result<TrustedVerificationKeys, String> {
 mod tests {
     use super::*;
 
+    /// `POLICY_TRUST_STORE_ENV_VAR` is process-global and tests run on
+    /// parallel threads; every test that touches it holds this lock.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn tmp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "fornax-trust-store-test-{name}-{}",
@@ -89,6 +99,7 @@ mod tests {
 
     #[test]
     fn no_env_var_no_file_yields_none_and_a_diagnostic() {
+        let _env = env_guard();
         std::env::remove_var(POLICY_TRUST_STORE_ENV_VAR);
         let home = tmp_dir("none");
         let (keys, diagnostics) = resolve_trust_store(&home);
@@ -101,6 +112,7 @@ mod tests {
 
     #[test]
     fn malformed_default_file_yields_none_and_a_diagnostic_never_a_panic() {
+        let _env = env_guard();
         std::env::remove_var(POLICY_TRUST_STORE_ENV_VAR);
         let home = tmp_dir("malformed");
         std::fs::write(home.join(POLICY_TRUST_STORE_FILE), "not json").unwrap();
@@ -114,6 +126,7 @@ mod tests {
 
     #[test]
     fn valid_default_file_is_loaded() {
+        let _env = env_guard();
         std::env::remove_var(POLICY_TRUST_STORE_ENV_VAR);
         let home = tmp_dir("valid");
         let raw = serde_json::json!({
@@ -136,6 +149,7 @@ mod tests {
 
     #[test]
     fn env_var_takes_precedence_over_default_file() {
+        let _env = env_guard();
         let home = tmp_dir("precedence-home");
         // A malformed default file that would fail if ever read.
         std::fs::write(home.join(POLICY_TRUST_STORE_FILE), "not json").unwrap();
