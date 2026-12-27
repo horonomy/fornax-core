@@ -56,6 +56,12 @@ class ExactPins(unittest.TestCase):
     def test_cli_exit_codes(self):
         self.assertEqual(w.main([str(Path(__file__).resolve().parent.parent)]), 0)
 
+    def test_a_second_major_in_the_lock_does_not_hide_or_fake_the_pinned_one(self):
+        two_versions = LOCK + '[[package]]\nname = "rustix"\nversion = "0.38.4"\n'
+        self.assertEqual(w.conflicts({"store/Cargo.toml": STORE}, two_versions), [])
+        stale = '[[package]]\nname = "rustix"\nversion = "0.38.4"\n[[package]]\nname = "rustix"\nversion = "1.1.5"\n'
+        self.assertEqual(len(w.conflicts({"store/Cargo.toml": STORE}, stale)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -48,7 +48,7 @@ def conflicts(manifests: dict[str, str], lock_text: str | None = None) -> list[s
         for pkg in tomllib.loads(lock_text).get("package", []):
             locked[pkg["name"]].add(pkg["version"])
         for name, versions in sorted(pins.items()):
-            if len(versions) == 1 and locked.get(name) and locked[name] != set(versions):
+            if len(versions) == 1 and locked.get(name) and not set(versions) <= locked[name]:
                 problems.append(f"{name} is pinned ={next(iter(versions))} but Cargo.lock holds {sorted(locked[name])}")
     return problems
 
