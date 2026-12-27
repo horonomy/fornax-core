@@ -599,4 +599,168 @@ mod tests {
         let decision = evaluate_receipt_gate(&v, &policy);
         assert_eq!(decision.outcome, GateOutcome::Reject);
     }
+
+    // FORNX-514 FX01-T03 / FX01-I03 (type level). Authored while compilation was held: rustfmt-checked only.
+
+    fn fresh() -> Freshness {
+        Freshness::Fresh {
+            not_after: "2026-01-02T00:00:00Z".to_string(),
+        }
+    }
+
+    fn proceed_body() -> ReceiptBody {
+        body(
+            Verdict::Verified,
+            RecommendationAction::Proceed,
+            Some("2026-01-02T00:00:00Z"),
+        )
+    }
+
+    fn codes(decision: &GateDecision) -> Vec<GateReasonCode> {
+        decision.reasons.iter().map(|r| r.code.clone()).collect()
+    }
+
+    #[test]
+    fn a_rejected_signature_is_a_reject_even_when_the_policy_does_not_require_one() {
+        let v = verified(
+            proceed_body(),
+            SignatureStatus::Rejected {
+                rejection: "signature does not verify".to_string(),
+            },
+            fresh(),
+        );
+        let policy = ReceiptGatePolicy::require_proceed_no_critical_gaps();
+        assert!(!policy.require_signature);
+        let decision = evaluate_receipt_gate(&v, &policy);
+        assert_eq!(decision.outcome, GateOutcome::Reject);
+        assert_eq!(codes(&decision), vec![GateReasonCode::SignatureRejected]);
+        assert_eq!(decision.reasons[0].detail, "signature does not verify");
+    }
+
+    #[test]
+    fn an_unverifiable_signature_holds_only_when_a_signature_is_required() {
+        let unverifiable = || SignatureStatus::Unverifiable {
+            reason: "no trust store".to_string(),
+        };
+        let required = ReceiptGatePolicy {
+            require_signature: true,
+            ..ReceiptGatePolicy::require_proceed_no_critical_gaps()
+        };
+        let held = evaluate_receipt_gate(
+            &verified(proceed_body(), unverifiable(), fresh()),
+            &required,
+        );
+        assert_eq!(held.outcome, GateOutcome::Hold);
+        assert_eq!(codes(&held), vec![GateReasonCode::SignatureUnverifiable]);
+
+        let optional = ReceiptGatePolicy::require_proceed_no_critical_gaps();
+        let accepted = evaluate_receipt_gate(
+            &verified(proceed_body(), unverifiable(), fresh()),
+            &optional,
+        );
+        assert_eq!(accepted.outcome, GateOutcome::Accept);
+    }
+
+    #[test]
+    fn an_unsigned_receipt_holds_only_when_a_signature_is_required() {
+        let required = ReceiptGatePolicy {
+            require_signature: true,
+            ..ReceiptGatePolicy::require_proceed_no_critical_gaps()
+        };
+        let held = evaluate_receipt_gate(
+            &verified(proceed_body(), SignatureStatus::Unsigned, fresh()),
+            &required,
+        );
+        assert_eq!(held.outcome, GateOutcome::Hold);
+        assert_eq!(
+            codes(&held),
+            vec![GateReasonCode::SignatureRequiredButAbsent]
+        );
+    }
+
+    #[test]
+    fn a_verified_signature_adds_no_signature_reason_and_only_it_accepts_under_a_required_policy() {
+        let required = ReceiptGatePolicy {
+            require_signature: true,
+            ..ReceiptGatePolicy::require_proceed_no_critical_gaps()
+        };
+        let signed = SignatureStatus::Verified {
+            key_id: fornax_types::policy::KeyId("test-key".to_string()),
+        };
+        let accepted = evaluate_receipt_gate(&verified(proceed_body(), signed, fresh()), &required);
+        assert_eq!(accepted.outcome, GateOutcome::Accept);
+        assert_eq!(codes(&accepted), vec![GateReasonCode::AllChecksSatisfied]);
+
+        for bad in [
+            SignatureStatus::Unsigned,
+            SignatureStatus::Unverifiable {
+                reason: "x".to_string(),
+            },
+            SignatureStatus::Rejected {
+                rejection: "x".to_string(),
+            },
+        ] {
+            let d = evaluate_receipt_gate(&verified(proceed_body(), bad, fresh()), &required);
+            assert_ne!(d.outcome, GateOutcome::Accept, "{d:?}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_signature_cannot_be_outvoted_and_every_failure_is_reported() {
+        let v = verified(
+            body(
+                Verdict::Verified,
+                RecommendationAction::Review,
+                Some("2026-01-01T00:00:00Z"),
+            ),
+            SignatureStatus::Rejected {
+                rejection: "tampered".to_string(),
+            },
+            Freshness::Expired {
+                not_after: "2026-01-01T00:00:00Z".to_string(),
+                now: "2026-01-03T00:00:00Z".to_string(),
+            },
+        );
+        let decision =
+            evaluate_receipt_gate(&v, &ReceiptGatePolicy::require_proceed_no_critical_gaps());
+        assert_eq!(decision.outcome, GateOutcome::Reject);
+        let got = codes(&decision);
+        assert!(got.contains(&GateReasonCode::SignatureRejected));
+        assert!(got.contains(&GateReasonCode::ReceiptExpired));
+        assert!(got.contains(&GateReasonCode::RecommendationNotAllowed));
+        assert!(!got.contains(&GateReasonCode::AllChecksSatisfied));
+    }
+
+    #[test]
+    fn gate_outcomes_and_reason_codes_serialize_as_snake_case_names() {
+        assert_eq!(
+            serde_json::to_value(GateOutcome::Reject).unwrap(),
+            serde_json::json!("reject")
+        );
+        assert_eq!(
+            serde_json::to_value(GateReasonCode::SignatureRejected).unwrap(),
+            serde_json::json!("signature_rejected")
+        );
+        assert_eq!(
+            serde_json::to_value(GateReasonCode::SignatureRequiredButAbsent).unwrap(),
+            serde_json::json!("signature_required_but_absent")
+        );
+        // Each distinct signature failure has its own code (FX01-T03: reasons differ).
+        let all = [
+            GateReasonCode::SignatureRequiredButAbsent,
+            GateReasonCode::SignatureUnverifiable,
+            GateReasonCode::SignatureRejected,
+        ];
+        let names: std::collections::BTreeSet<String> = all
+            .iter()
+            .map(|c| {
+                serde_json::to_value(c)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(names.len(), 3);
+    }
 }
