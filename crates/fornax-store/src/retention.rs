@@ -599,10 +599,13 @@ impl Store {
     /// still find and process it; this is what keeps the sweep correct
     /// without a single giant "find every expired row" query. An expired
     /// row is dispatched by `record_table`: `"evidence"` is soft-purged via
-    /// [`Store::purge_evidence_payload`]; `"agent_events"`/`"claims"`/
-    /// `"findings"` are hard-deleted (matching
-    /// [`Store::delete_records_for_tenant`]'s own per-table match arms);
-    /// any other table is left alone. Either way, an EXPIRED row's lineage
+    /// [`Store::purge_evidence_payload`]; `"agent_events"`/`"claims"` are
+    /// hard-deleted, or purged in place when a surviving row references them
+    /// (FORNX-467); `"findings"`, `"corpus_candidates"`, the `adjudication_*`
+    /// tables, `"acquisition_log"`, `"review_feedback"`, `"ingest_quarantine"`
+    /// and `"evidence_consumption"` are hard-deleted; a row of any other table
+    /// only loses its lineage tag. Only evidence and `agent_events`/`claims`
+    /// rows produce an audit event. Either way, an EXPIRED row's lineage
     /// tag is always removed, its purpose (find this record when its
     /// window elapses) having been fulfilled.
     ///
@@ -854,8 +857,13 @@ impl Store {
             .await?;
         }
 
-        // FORNX-319/FORNX-315/FORNX-467: every purge emits an AuditEvent,
-        // appended on `tx` before the commit so purge and audit are atomic.
+        // FORNX-319/FORNX-315/FORNX-467: an evidence purge and an
+        // `agent_events`/`claims` hard delete or in-place purge each emit an
+        // AuditEvent, appended on `tx` before the commit so purge and audit
+        // are atomic. The other swept classes (findings, corpus_candidates,
+        // adjudication_*, acquisition_log, review_feedback, ingest_quarantine,
+        // evidence_consumption) are hard-deleted WITHOUT an audit event; that
+        // coverage is an open owner decision (FORNX-486), not a guarantee.
         // Payloads carry only ids and the disposition; attributes are
         // redacted exactly as `Store::append_audit_event` does.
         let mut audit_events: Vec<AuditEvent> = purged_evidence_ids
@@ -2512,5 +2520,138 @@ mod tests {
             "purge must roll back with the audit"
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    /// FORNX-467 / FORNX-486 H1: the in-place purge branch (event referenced by a
+    /// claim, claim referenced by a finding) is atomic with its audit append too.
+    /// With the audit insert forced to fail, the sweep errors and the raw content
+    /// of both rows is byte-for-byte unchanged. Retained fixture: the unique
+    /// database under the temp dir is deliberately left in place, and the test
+    /// never deletes anything -- the failing trigger aborts before any write
+    /// commits.
+    #[tokio::test]
+    async fn failed_audit_append_rolls_back_an_in_place_purge_of_event_and_claim() {
+        use fornax_types::{AgentEvent, Claim, EventKind, Finding, Provider, Verdict};
+        const CANARY: &str = "RAW-CANARY-91c2";
+        let path = std::env::temp_dir().join(format!(
+            "fornax-retention-atomic-inplace-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let store = Store::open(&path).await.expect("open db");
+        let now = Utc::now();
+        let old = (now - chrono::Duration::days(40)).to_rfc3339();
+        let event = AgentEvent {
+            id: uuid::Uuid::new_v4(),
+            session_id: "s-1".into(),
+            provider: Provider::ClaudeCode,
+            kind: EventKind::PostToolUse,
+            observed_at: old.clone(),
+            tool_name: Some("Bash".into()),
+            tool_input: Some(serde_json::json!({"command": CANARY})),
+            tool_response: Some(serde_json::json!({"stdout": CANARY})),
+            raw: serde_json::json!({"cwd": CANARY}),
+        };
+        store.insert_event(&event).await.unwrap();
+        let claim = Claim {
+            id: uuid::Uuid::new_v4(),
+            session_id: "s-1".into(),
+            source_event_id: event.id,
+            text: format!("tests pass {CANARY}"),
+            subject: "test_result".into(),
+            claimed_at: old.clone(),
+        };
+        store.insert_claim(&claim).await.unwrap();
+        store
+            .insert_finding(&Finding {
+                id: uuid::Uuid::new_v4(),
+                claim_id: claim.id,
+                verdict: Verdict::Verified,
+                evidence_ids: vec![],
+                verifier_name: "v".into(),
+                rationale: "kept".into(),
+                computed_at: old.clone(),
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE dataset_lineage_tags SET recorded_at = ?1")
+            .bind(&old)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        let snapshot = |store: &Store| {
+            let pool = store.pool.clone();
+            async move {
+                let ev: (Option<String>, Option<String>, String) =
+                    sqlx::query_as("SELECT tool_input, tool_response, raw FROM agent_events")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                let cl: String = sqlx::query_scalar("SELECT text FROM claims")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                let tags: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dataset_lineage_tags")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                (ev, cl, tags)
+            }
+        };
+        let before = snapshot(&store).await;
+        assert!(
+            before.0 .0.as_deref().unwrap().contains(CANARY),
+            "{before:?}"
+        );
+        assert!(before.1.contains(CANARY), "{before:?}");
+
+        sqlx::query(
+            "CREATE TRIGGER fail_audit_inplace BEFORE INSERT ON audit_events
+             BEGIN SELECT RAISE(ABORT, 'audit append refused'); END",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        assert!(store.sweep_expired_records(now, None, 1000).await.is_err());
+
+        assert_eq!(
+            snapshot(&store).await,
+            before,
+            "in-place purge must roll back with the audit"
+        );
+        let audits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(audits, 0, "no audit row may survive a failed append");
+    }
+
+    /// FORNX-467 / FORNX-486 H1 (structural guard, executes no sweep): in
+    /// `sweep_expired_records` the `RecordPurged` audit append runs on the same
+    /// transaction (`&mut tx`) and comes after the in-place `UPDATE`s and before
+    /// `tx.commit()`. Moving the append out of the transaction or after the
+    /// commit would break purge/audit atomicity for the in-place and claim
+    /// branches. This reads the source text only; it opens no database and
+    /// performs no write or deletion. It is an ordering guard, not a behavioural
+    /// rollback proof.
+    #[test]
+    fn sweep_audit_append_stays_on_the_purge_transaction_before_commit() {
+        let src = include_str!("retention.rs");
+        let from = src
+            .find("pub async fn sweep_expired_records")
+            .expect("sweep fn present");
+        let body = &src[from..];
+        let commit = body.find("tx.commit().await?;").expect("commit present");
+        let body = &body[..commit];
+        let audit = body
+            .find("append_audit_event_locked(&mut tx")
+            .expect("audit append must run on the sweep transaction");
+        for update in ["UPDATE agent_events", "UPDATE claims SET text"] {
+            let at = body
+                .find(update)
+                .unwrap_or_else(|| panic!("{update} present"));
+            assert!(at < audit, "{update} must precede the audit append");
+        }
     }
 }
