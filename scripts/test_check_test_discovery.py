@@ -42,6 +42,11 @@ class Discovery(unittest.TestCase):
         self.assertFalse(d.mentioned("scripts/test_a.py", "run: python3 scripts/test_ab.py"))
         self.assertTrue(d.mentioned("scripts/test_a.py", "python3 -m unittest test_a"))
 
+    def test_a_comment_naming_the_file_does_not_count_as_running_it(self):
+        self.assertFalse(d.mentioned("scripts/test_foo.py", "# TODO run test_foo later"))
+        self.assertFalse(d.mentioned("scripts/test_foo.py", "  run: echo hi   # scripts/test_foo.py"))
+        self.assertTrue(d.mentioned("scripts/test_foo.py", "  run: python3 scripts/test_foo.py  # real"))
+
     def test_the_real_repository_is_consistent(self):
         root = Path(__file__).resolve().parent.parent
         self.assertEqual(d.check(d.tracked_files(root), d.workflow_text(root)), [])

@@ -49,7 +49,13 @@ def discover(files: list[str]) -> list[str]:
     return sorted(f for f in files if TEST_FILE.search(f))
 
 
+def without_comments(workflow_text: str) -> str:
+    """Drop YAML comments so a TODO that names a test file does not count as running it."""
+    return "\n".join(re.sub(r"(^|\s)#.*$", "", line) for line in workflow_text.splitlines())
+
+
 def mentioned(test_file: str, workflow_text: str) -> bool:
+    workflow_text = without_comments(workflow_text)
     module = Path(test_file).stem
     return test_file in workflow_text or re.search(rf"\b{re.escape(module)}\b", workflow_text) is not None
 
