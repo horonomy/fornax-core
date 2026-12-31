@@ -499,3 +499,50 @@ fn a_real_session_id_piped_on_stdin_never_reaches_stdout_or_stderr() {
         );
     }
 }
+
+/// FORNX-522 regression. The collision cannot be produced on demand with the
+/// real kernel (it rarely hands a just-freed port back), so the "kernel" here
+/// is injected: the first listener offered is on a port already handed out as
+/// closed, exactly the case that let a stub daemon receive another test's
+/// `fornax` requests. The helper must refuse it and return a different port.
+#[test]
+fn a_fake_daemon_is_never_bound_to_a_port_handed_out_as_closed() {
+    let colliding = TcpListener::bind("127.0.0.1:0").unwrap();
+    let collision_port = colliding.local_addr().unwrap().port();
+    let closed = Mutex::new(HashSet::from([collision_port]));
+
+    let mut first_offer = Some(colliding);
+    let (listener, port) = bind_avoiding(&closed, || {
+        first_offer
+            .take()
+            .unwrap_or_else(|| TcpListener::bind("127.0.0.1:0").unwrap())
+    });
+
+    assert!(
+        first_offer.is_none(),
+        "the colliding listener was never offered, so this test proved nothing"
+    );
+    assert_ne!(
+        port, collision_port,
+        "a fake daemon was bound to a port already handed out as closed"
+    );
+    assert_eq!(listener.local_addr().unwrap().port(), port);
+}
+
+/// The other half: skipping is only for ports in the closed set, so a daemon
+/// still binds the first port the kernel offers when it is not.
+#[test]
+fn a_fake_daemon_keeps_the_first_port_offered_when_it_is_not_closed() {
+    let offered = TcpListener::bind("127.0.0.1:0").unwrap();
+    let offered_port = offered.local_addr().unwrap().port();
+    let closed = Mutex::new(HashSet::new());
+
+    let mut first_offer = Some(offered);
+    let (_listener, port) = bind_avoiding(&closed, || {
+        first_offer
+            .take()
+            .expect("a second listener was requested although the first was usable")
+    });
+
+    assert_eq!(port, offered_port);
+}
