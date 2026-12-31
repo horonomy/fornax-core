@@ -50,6 +50,35 @@ fn closed_port() -> u16 {
     }
 }
 
+/// Binds a loopback listener on an ephemeral port, skipping every port in
+/// `closed`. `closed` is held across each bind and check so a concurrent
+/// `closed_port` cannot release a port between the two. A skipped listener is
+/// kept alive until a usable one is found, otherwise the kernel could hand the
+/// same number straight back.
+fn bind_avoiding(
+    closed: &Mutex<HashSet<u16>>,
+    mut bind: impl FnMut() -> TcpListener,
+) -> (TcpListener, u16) {
+    let mut skipped = Vec::new();
+    loop {
+        let listener = bind();
+        let port = listener.local_addr().unwrap().port();
+        if !closed.lock().unwrap().contains(&port) {
+            return (listener, port);
+        }
+        skipped.push(listener);
+    }
+}
+
+/// The listener for any fake daemon (stub or hung). Never on a port this
+/// process handed out as closed: the stub counts the `/api/status` requests it
+/// receives, so a closed-port test's `fornax` process reaching it instead of a
+/// refusal adds requests the counting tests do not expect (FORNX-522: saw 4,
+/// expected 2).
+fn bind_daemon_listener() -> (TcpListener, u16) {
+    bind_avoiding(closed_ports(), || TcpListener::bind("127.0.0.1:0").unwrap())
+}
+
 /// A port where something is listening but will never answer: a daemon that
 /// is up and hung, rather than stopped.
 ///
@@ -57,15 +86,7 @@ fn closed_port() -> u16 {
 /// the socket, and a closed socket is a refusal — which is the other case
 /// entirely, and already covered.
 fn hung_port() -> u16 {
-    let (listener, port) = loop {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        // Taken while holding the lock so a concurrent `closed_port` cannot
-        // release this very port between the check and the listen.
-        if !closed_ports().lock().unwrap().contains(&port) {
-            break (listener, port);
-        }
-    };
+    let (listener, port) = bind_daemon_listener();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             std::thread::spawn(move || {
@@ -259,8 +280,7 @@ fn spawn_stub_daemon(
     home: &std::path::Path,
     session_id: &str,
 ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (listener, port) = bind_daemon_listener();
     let identity = fornax_types::home_identity(home);
     let session_id = session_id.to_string();
     let seen_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
