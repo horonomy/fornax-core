@@ -135,7 +135,11 @@ fn the_provider_exits_zero_with_a_payload_when_no_daemon_is_running() {
 
     let payload: serde_json::Value = serde_json::from_str(run.stdout.trim())
         .unwrap_or_else(|e| panic!("stdout was not a payload: {e}\n{}", run.stdout));
-    assert_eq!(payload["availability"], "unavailable");
+    assert_eq!(
+        payload["availability"], "unavailable",
+        "a closed port must read as unavailable; payload was: {}",
+        run.stdout
+    );
     assert_eq!(payload["provider"], "fornax");
     assert_eq!(payload["scope"], "host");
 
