@@ -51,10 +51,11 @@ fn closed_port() -> u16 {
 }
 
 /// Binds a loopback listener on an ephemeral port, skipping every port in
-/// `closed`. `closed` is held across each bind and check so a concurrent
-/// `closed_port` cannot release a port between the two. A skipped listener is
-/// kept alive until a usable one is found, otherwise the kernel could hand the
-/// same number straight back.
+/// `closed`. Correctness comes from holding the live listener while its port is
+/// checked: `closed_port` cannot bind that port while it is held, and a port it
+/// already released is in `closed` before it is released, so the check sees it.
+/// A skipped listener is kept alive until a usable one is found, otherwise the
+/// kernel could hand the same number straight back.
 fn bind_avoiding(
     closed: &Mutex<HashSet<u16>>,
     mut bind: impl FnMut() -> TcpListener,
