@@ -137,6 +137,21 @@ pub fn codex_home_dir(home: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// `CODEX_HOME` is process-global and cargo runs these tests on parallel
+    /// threads. Saving and restoring the variable does not serialize two
+    /// tests that set and remove it, so every test that mutates it holds this
+    /// lock for its whole body (FORNX-524: `remove_var` from one test landed
+    /// between the other's `set_var` and its read, which then saw the
+    /// variable unset). A panicking test must not wedge the other one, hence
+    /// the poison tolerance.
+    static CODEX_HOME_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_codex_home_env() -> std::sync::MutexGuard<'static, ()> {
+        CODEX_HOME_ENV
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn scratch() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("fht-snapshot-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -191,10 +206,10 @@ mod tests {
 
     #[test]
     fn codex_home_dir_joins_dot_codex() {
-        // SAFETY (test-only): this crate's test suite is the only place
-        // that ever reads or sets `CODEX_HOME`, so these two tests racing
-        // each other is the only hazard, and the saved/restored env var
-        // confines the mutation to this test's own duration.
+        // This crate's tests are the only readers and writers of
+        // `CODEX_HOME`; the lock keeps the two that mutate it apart, and the
+        // saved/restored value leaves the variable as this test found it.
+        let _env = lock_codex_home_env();
         let saved = std::env::var_os("CODEX_HOME");
         std::env::remove_var("CODEX_HOME");
         let home = Path::new("/home/op");
@@ -207,6 +222,7 @@ mod tests {
 
     #[test]
     fn codex_home_dir_honors_codex_home_override() {
+        let _env = lock_codex_home_env();
         let saved = std::env::var_os("CODEX_HOME");
         let scratch = scratch();
         std::env::set_var("CODEX_HOME", &scratch);
