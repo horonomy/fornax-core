@@ -110,9 +110,16 @@ struct Run {
     stdout: String,
     stderr: String,
     status: std::process::ExitStatus,
+    /// Wall time from spawn to exit. Only used in failure messages: a
+    /// `daemon_too_slow` answer from a closed port is either a starved
+    /// process (elapsed well past the 200 ms hot-path budget) or something
+    /// that accepted and never answered (elapsed near the budget), and the
+    /// payload alone cannot tell the two apart (FORNX-523).
+    elapsed: Duration,
 }
 
 fn run(subcommand: &str, home: &std::path::Path, port: u16) -> Run {
+    let started = Instant::now();
     let out = Command::new(fornax_bin())
         .args(["statusline", subcommand])
         .env("FORNAX_HOME", home)
@@ -123,6 +130,7 @@ fn run(subcommand: &str, home: &std::path::Path, port: u16) -> Run {
         stdout: String::from_utf8(out.stdout).unwrap(),
         stderr: String::from_utf8(out.stderr).unwrap(),
         status: out.status,
+        elapsed: started.elapsed(),
     }
 }
 
@@ -138,8 +146,8 @@ fn the_provider_exits_zero_with_a_payload_when_no_daemon_is_running() {
         .unwrap_or_else(|e| panic!("stdout was not a payload: {e}\n{}", run.stdout));
     assert_eq!(
         payload["availability"], "unavailable",
-        "a closed port must read as unavailable; payload was: {}",
-        run.stdout
+        "a closed port must read as unavailable; the process took {:?}; payload was: {}",
+        run.elapsed, run.stdout
     );
     assert_eq!(payload["provider"], "fornax");
     assert_eq!(payload["scope"], "host");
@@ -251,6 +259,7 @@ fn a_hung_daemon_is_bounded_and_is_not_reported_as_a_stopped_one() {
 /// tests, which start from a hand-built daemon response rather than a real
 /// resolved session id flowing in from stdin.
 fn run_with_stdin(subcommand: &str, home: &std::path::Path, port: u16, stdin_bytes: &[u8]) -> Run {
+    let started = Instant::now();
     let mut child = Command::new(fornax_bin())
         .args(["statusline", subcommand])
         .env("FORNAX_HOME", home)
@@ -266,6 +275,7 @@ fn run_with_stdin(subcommand: &str, home: &std::path::Path, port: u16, stdin_byt
         stdout: String::from_utf8(out.stdout).unwrap(),
         stderr: String::from_utf8(out.stderr).unwrap(),
         status: out.status,
+        elapsed: started.elapsed(),
     }
 }
 
