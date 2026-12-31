@@ -206,8 +206,9 @@ mod tests {
 
     #[test]
     fn codex_home_dir_joins_dot_codex() {
-        // This crate's tests are the only readers and writers of
-        // `CODEX_HOME`; the lock keeps the two that mutate it apart, and the
+        // These two tests are the only ones in this crate that mutate
+        // `CODEX_HOME` (the `launch` tests read it indirectly but assert
+        // nothing that depends on it); the lock keeps the two apart, and the
         // saved/restored value leaves the variable as this test found it.
         let _env = lock_codex_home_env();
         let saved = std::env::var_os("CODEX_HOME");
