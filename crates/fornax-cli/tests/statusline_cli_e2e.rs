@@ -110,11 +110,13 @@ struct Run {
     stdout: String,
     stderr: String,
     status: std::process::ExitStatus,
-    /// Wall time from spawn to exit. Only used in failure messages: a
-    /// `daemon_too_slow` answer from a closed port is either a starved
-    /// process (elapsed well past the 200 ms hot-path budget) or something
-    /// that accepted and never answered (elapsed near the budget), and the
-    /// payload alone cannot tell the two apart (FORNX-523).
+    /// Wall time from spawn until the output was collected. Only used in
+    /// failure messages (FORNX-523). `daemon_too_slow` from a closed port means
+    /// the 200 ms hot-path budget elapsed, which starts at request send, so
+    /// this value also includes process start and runtime init. It is evidence,
+    /// not a discriminator: far above 200 ms points to a starved process, close
+    /// to 200 ms plus normal startup points to a stall after connect (the port
+    /// may have been reused by another listener).
     elapsed: Duration,
 }
 
