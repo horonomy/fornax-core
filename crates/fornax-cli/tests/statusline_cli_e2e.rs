@@ -50,6 +50,36 @@ fn closed_port() -> u16 {
     }
 }
 
+/// Binds a loopback listener on an ephemeral port, skipping every port in
+/// `closed`. Correctness comes from holding the live listener while its port is
+/// checked: `closed_port` cannot bind that port while it is held, and a port it
+/// already released is in `closed` before it is released, so the check sees it.
+/// A skipped listener is kept alive until a usable one is found, otherwise the
+/// kernel could hand the same number straight back.
+fn bind_avoiding(
+    closed: &Mutex<HashSet<u16>>,
+    mut bind: impl FnMut() -> TcpListener,
+) -> (TcpListener, u16) {
+    let mut skipped = Vec::new();
+    loop {
+        let listener = bind();
+        let port = listener.local_addr().unwrap().port();
+        if !closed.lock().unwrap().contains(&port) {
+            return (listener, port);
+        }
+        skipped.push(listener);
+    }
+}
+
+/// The listener for any fake daemon (stub or hung). Never on a port this
+/// process handed out as closed: the stub counts the `/api/status` requests it
+/// receives, so a closed-port test's `fornax` process reaching it instead of a
+/// refusal adds requests the counting tests do not expect (FORNX-522: saw 4,
+/// expected 2).
+fn bind_daemon_listener() -> (TcpListener, u16) {
+    bind_avoiding(closed_ports(), || TcpListener::bind("127.0.0.1:0").unwrap())
+}
+
 /// A port where something is listening but will never answer: a daemon that
 /// is up and hung, rather than stopped.
 ///
@@ -57,15 +87,7 @@ fn closed_port() -> u16 {
 /// the socket, and a closed socket is a refusal — which is the other case
 /// entirely, and already covered.
 fn hung_port() -> u16 {
-    let (listener, port) = loop {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        // Taken while holding the lock so a concurrent `closed_port` cannot
-        // release this very port between the check and the listen.
-        if !closed_ports().lock().unwrap().contains(&port) {
-            break (listener, port);
-        }
-    };
+    let (listener, port) = bind_daemon_listener();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             std::thread::spawn(move || {
@@ -114,7 +136,11 @@ fn the_provider_exits_zero_with_a_payload_when_no_daemon_is_running() {
 
     let payload: serde_json::Value = serde_json::from_str(run.stdout.trim())
         .unwrap_or_else(|e| panic!("stdout was not a payload: {e}\n{}", run.stdout));
-    assert_eq!(payload["availability"], "unavailable");
+    assert_eq!(
+        payload["availability"], "unavailable",
+        "a closed port must read as unavailable; payload was: {}",
+        run.stdout
+    );
     assert_eq!(payload["provider"], "fornax");
     assert_eq!(payload["scope"], "host");
 
@@ -259,8 +285,7 @@ fn spawn_stub_daemon(
     home: &std::path::Path,
     session_id: &str,
 ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (listener, port) = bind_daemon_listener();
     let identity = fornax_types::home_identity(home);
     let session_id = session_id.to_string();
     let seen_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -478,4 +503,51 @@ fn a_real_session_id_piped_on_stdin_never_reaches_stdout_or_stderr() {
             run.stderr
         );
     }
+}
+
+/// FORNX-522 regression. The collision cannot be produced on demand with the
+/// real kernel (it rarely hands a just-freed port back), so the "kernel" here
+/// is injected: the first listener offered is on a port already handed out as
+/// closed, exactly the case that let a stub daemon receive another test's
+/// `fornax` requests. The helper must refuse it and return a different port.
+#[test]
+fn a_fake_daemon_is_never_bound_to_a_port_handed_out_as_closed() {
+    let colliding = TcpListener::bind("127.0.0.1:0").unwrap();
+    let collision_port = colliding.local_addr().unwrap().port();
+    let closed = Mutex::new(HashSet::from([collision_port]));
+
+    let mut first_offer = Some(colliding);
+    let (listener, port) = bind_avoiding(&closed, || {
+        first_offer
+            .take()
+            .unwrap_or_else(|| TcpListener::bind("127.0.0.1:0").unwrap())
+    });
+
+    assert!(
+        first_offer.is_none(),
+        "the colliding listener was never offered, so this test proved nothing"
+    );
+    assert_ne!(
+        port, collision_port,
+        "a fake daemon was bound to a port already handed out as closed"
+    );
+    assert_eq!(listener.local_addr().unwrap().port(), port);
+}
+
+/// The other half: skipping is only for ports in the closed set, so a daemon
+/// still binds the first port the kernel offers when it is not.
+#[test]
+fn a_fake_daemon_keeps_the_first_port_offered_when_it_is_not_closed() {
+    let offered = TcpListener::bind("127.0.0.1:0").unwrap();
+    let offered_port = offered.local_addr().unwrap().port();
+    let closed = Mutex::new(HashSet::new());
+
+    let mut first_offer = Some(offered);
+    let (_listener, port) = bind_avoiding(&closed, || {
+        first_offer
+            .take()
+            .expect("a second listener was requested although the first was usable")
+    });
+
+    assert_eq!(port, offered_port);
 }
