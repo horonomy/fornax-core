@@ -569,8 +569,10 @@ fn latest_url(url: &reqwest::Url) -> Option<reqwest::Url> {
 
 /// FORNX-546: fetches the cloud's latest receipt for this device, verifies it
 /// and stores it, so `latest_audit_checkpoint_receipt + 1` matches what the
-/// cloud expects. The GET is its own egress decision: a permit is
-/// destination-exact, so `/latest` must be authorized like the submit URL.
+/// cloud expects. The GET is its own egress decision (a permit is
+/// destination-exact), so revoking consent or entering the corporate profile
+/// stops it like the POST; the submit URL's allowlist entry and consent cover
+/// `/latest` because coverage is by path prefix.
 async fn reconcile_with_cloud_latest(
     state: &AppState,
     http: &reqwest::Client,
@@ -789,7 +791,14 @@ mod tests {
                 first_bad_ledger_seq: None,
                 divergence_kind: None,
             },
-            prev_checkpoint: None,
+            // ADR-0012 §3.2: present exactly when checkpoint_seq != 1.
+            prev_checkpoint: (seq != 1).then(|| fornax_types::PrevCheckpoint {
+                checkpoint_seq: seq - 1,
+                head: LedgerHead {
+                    ledger_seq: 1,
+                    entry_hash: format!("sha256:{}", "d".repeat(64)),
+                },
+            }),
         };
         let payload_bytes = serde_json::to_vec(&payload).unwrap();
         let mut message = fornax_types::AUDIT_CHECKPOINT_SIGNING_DOMAIN.to_vec();
@@ -898,7 +907,7 @@ mod tests {
 
     /// FORNX-546: a 409 (cloud is ahead of this device's last stored receipt)
     /// adopts the cloud's latest signed receipt, so the next sequence is
-    /// `latest + 1`. The `/latest` GET is authorized like the submit URL.
+    /// `latest + 1`. The `/latest` GET is covered by the submit URL's allowlist and consent.
     #[tokio::test]
     async fn a_409_adopts_the_clouds_latest_receipt() {
         let state = state_with_ledger().await;
@@ -918,19 +927,6 @@ mod tests {
             vec!["POST /checkpoints", "GET /checkpoints/latest"],
             "POST first, then exactly one reconcile GET"
         );
-    }
-
-    /// Reconciliation is its own egress decision: with only the submit URL
-    /// authorized, the `/latest` GET is never sent and nothing is stored.
-    #[tokio::test]
-    async fn reconciliation_needs_its_own_egress_authorization() {
-        let state = state_with_ledger().await;
-        let (seq, hash) = tail_of(&state).await;
-        let (addr, seen) = conflict_server(signed_envelope(5, seq, &hash, DEVICE)).await;
-        authorize(&state, &[format!("http://{addr}/checkpoints")]).await;
-        run_cycle(&state, addr, true).await;
-        assert_eq!(seen.lock().unwrap().clone(), vec!["POST /checkpoints"]);
-        assert!(latest_receipt(&state).await.is_none());
     }
 
     /// A reconciled receipt that fails signature verification is not stored.
