@@ -98,8 +98,8 @@ fn redact_url_userinfo(line: &str) -> String {
         // (no ':' before the '@') and a legitimate '@' in a path (`/@scope/pkg`) are left alone.
         let userinfo_has_password = match authority.find('@') {
             Some(first_at) => authority[..first_at].contains(':'),
-            None => authority.rsplit_once(':').is_some_and(|(user, port)| {
-                !user.is_empty() && !port.is_empty() && !port.chars().all(|c| c.is_ascii_digit())
+            None => authority.rsplit_once(':').is_some_and(|(_, port)| {
+                port.is_empty() || !port.chars().all(|c| c.is_ascii_digit())
             }),
         };
         if userinfo_has_password {
@@ -183,24 +183,54 @@ fn looks_like_slashed_base64(run: &str) -> bool {
         && run.chars().any(|c| c.is_ascii_digit())
 }
 
-/// `<sha>..<sha>`, `<sha>.patch`, `<uuid>.jsonl`: dot-joined identifiers and short words. Every
-/// dotted piece must be a commit id / UUID or shorter than a secret would be.
-fn is_id_dotted_name(run: &str) -> bool {
-    run.contains('.')
-        && run
-            .split('.')
-            .all(|piece| is_hex_of_len(piece, 40) || is_uuid(piece) || piece.len() < 12)
+/// A name, not a secret: every `-`/`_`/`.` piece is a commit id, a UUID, digits, lowercase
+/// letters, or a very short (<= 5) piece, as in `0001-pr-governance-migration.md`,
+/// `<sha>..<sha>`, `<sha>.patch` or `rollout-2026-10-15T12-00-00-<uuid>.jsonl`. A base64url token
+/// (random mixed-case pieces joined by `-`/`_`) and a hyphenated random secret such as
+/// `abcd1234-efgh5678-ijkl9012` are not name-like.
+fn is_name_like(text: &str, exempt_ids: bool) -> bool {
+    let masked;
+    let text = if exempt_ids && text.is_ascii() {
+        masked = mask_embedded_uuids(text);
+        masked.as_str()
+    } else {
+        text
+    };
+    text.split(['-', '_', '.']).all(|piece| {
+        piece.len() <= 5
+            || (exempt_ids && (is_hex_of_len(piece, 40) || is_uuid(piece)))
+            || piece.chars().all(|c| c.is_ascii_digit())
+            || piece.chars().all(|c| c.is_ascii_lowercase())
+    })
 }
 
-/// Judge one `/`-component of a URL or path. Component names are built from short
-/// words, numbers and identifiers joined by `-`, `_` and `.` (`0001-pr-governance-
-/// migration.md`, `<sha>..<sha>`, `<sha>.patch`), so here a component is secret only
-/// when one of its pieces is itself secret-shaped: a `sk-ant-...` token or a JWT
-/// still has a long piece, while a hyphenated file name does not.
-fn path_component_is_secret(component: &str, exempt_ids: bool) -> bool {
-    component
-        .split(['-', '_', '.'])
-        .any(|piece| looks_like_generic_high_entropy_secret(piece, exempt_ids))
+/// Replace a UUID that sits between separators (`...-<uuid>.jsonl`) with a short placeholder,
+/// because its own hyphens would otherwise split it into 8-hex pieces. ASCII only.
+fn mask_embedded_uuids(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let boundary = |b: u8| matches!(b, b'-' | b'_' | b'.');
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_start = i == 0 || boundary(bytes[i - 1]);
+        if at_start
+            && i + 36 <= bytes.len()
+            && is_uuid(&text[i..i + 36])
+            && (i + 36 == bytes.len() || boundary(bytes[i + 36]))
+        {
+            out.push('x');
+            i += 36;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// A secret-shaped run/component is redacted unless it is clearly a name.
+fn is_secret_and_not_a_name(text: &str, exempt_ids: bool) -> bool {
+    looks_like_generic_high_entropy_secret(text, exempt_ids) && !is_name_like(text, exempt_ids)
 }
 
 /// Redact one maximal run of secret-alphabet characters. URL remainders
@@ -209,13 +239,18 @@ fn path_component_is_secret(component: &str, exempt_ids: bool) -> bool {
 /// a component is still caught; any other run containing `/` is judged whole only
 /// when it is shaped like slashed base64, and per component otherwise.
 fn redact_run(run: &str, exempt_ids: bool) -> String {
+    // In a credential context (`secret_key=<v>`, `Bearer <v>`) the whole run is judged first: a
+    // slash-bearing secret must not escape through per-component judging.
+    if !exempt_ids && looks_like_generic_high_entropy_secret(run, false) {
+        return "[REDACTED]".to_string();
+    }
     let per_component = run.starts_with("//")
         || is_path_like(run)
         || (run.contains('/') && !looks_like_slashed_base64(run));
     if per_component {
         run.split('/')
             .map(|component| {
-                if path_component_is_secret(component, exempt_ids) {
+                if is_secret_and_not_a_name(component, exempt_ids) {
                     "[REDACTED]"
                 } else {
                     component
@@ -223,9 +258,7 @@ fn redact_run(run: &str, exempt_ids: bool) -> String {
             })
             .collect::<Vec<_>>()
             .join("/")
-    } else if looks_like_generic_high_entropy_secret(run, exempt_ids)
-        && !(exempt_ids && is_id_dotted_name(run))
-    {
+    } else if is_secret_and_not_a_name(run, exempt_ids) {
         "[REDACTED]".to_string()
     } else {
         run.to_string()
@@ -250,6 +283,10 @@ const CREDENTIAL_SEGMENTS: &[&str] = &[
     "keys",
     "apikey",
     "pat",
+    "reset",
+    "invite",
+    "magic",
+    "otp",
 ];
 
 /// Whether a word (a preceding token, or the text before a value inside a token
@@ -258,13 +295,35 @@ const CREDENTIAL_SEGMENTS: &[&str] = &[
 /// `author` and `session_id` do not. In a credential context even a 40-hex or
 /// UUID value is treated as a secret.
 fn names_a_credential(word: &str) -> bool {
-    word.split(|c: char| !c.is_ascii_alphanumeric())
+    // Break camelCase (`accessKey` -> access, Key) as well as non-alphanumerics.
+    let mut spaced = String::with_capacity(word.len() + 4);
+    let mut previous_lower = false;
+    for c in word.chars() {
+        if c.is_ascii_uppercase() && previous_lower {
+            spaced.push(' ');
+        }
+        previous_lower = c.is_ascii_lowercase();
+        spaced.push(c);
+    }
+    spaced
+        .split(|c: char| !c.is_ascii_alphanumeric())
         .map(str::to_ascii_lowercase)
         .any(|segment| {
             CREDENTIAL_SEGMENTS.contains(&segment.as_str())
-                || segment.ends_with("token")
-                || segment.ends_with("secret")
-                || segment.ends_with("password")
+                || [
+                    "token",
+                    "secret",
+                    "password",
+                    "apikey",
+                    "accesskey",
+                    "secretkey",
+                    "privatekey",
+                ]
+                .iter()
+                .any(|suffix| segment.ends_with(suffix))
+                || ["authkey", "signingkey", "encryptionkey", "masterkey"]
+                    .iter()
+                    .any(|suffix| segment.ends_with(suffix))
         })
 }
 
@@ -623,5 +682,85 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(5),
             "redact_text is not linear"
         );
+    }
+
+    #[test]
+    fn redacts_base64url_tokens_in_url_paths_and_keeps_name_like_components() {
+        let token = "Xy3_kL9-pQ2wR7tV5nB8mC1zA4dF6gH0jSeU";
+        let out = redact_text(&format!(
+            "curl https://host.example.com/download/{token}/file.zip"
+        ));
+        assert!(!out.contains(token), "{out}");
+        assert!(out.contains("host.example.com/download/"), "{out}");
+        let kept = "see ./rollout-2026-10-15T12-00-00-550e8400-e29b-41d4-a716-446655440000.jsonl";
+        assert_eq!(redact_text(kept), kept);
+    }
+
+    #[test]
+    fn redacts_userinfo_with_empty_user_or_leading_slash_password() {
+        for url in [
+            "redis://:pa/ss@host.example.com/0",
+            "postgres://user:/pass@host.example.com/db",
+        ] {
+            let out = redact_text(&format!("connect {url} ok"));
+            assert!(!out.contains("pa/ss") && !out.contains("/pass"), "{out}");
+            assert!(out.contains("@host.example.com"), "{out}");
+        }
+    }
+
+    #[test]
+    fn camel_case_and_concatenated_credential_keys_redact_identifier_values() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let sha = "4f0c2a9b7d1e3a5c6b8d0e2f4a6c8e0b1d3f5a7c";
+        for key in [
+            "accessKey",
+            "secretKey",
+            "privateKey",
+            "apiKey",
+            "signingkey",
+            "authToken",
+        ] {
+            let v = redact_json(&serde_json::json!({ key: uuid, "other": { key: sha } }));
+            assert_eq!(v[key], "[REDACTED]", "{key}");
+            assert_eq!(v["other"][key], "[REDACTED]", "{key}");
+        }
+        assert!(
+            !names_a_credential("monkey")
+                && !names_a_credential("author")
+                && !names_a_credential("session_id")
+        );
+    }
+
+    #[test]
+    fn a_credential_named_slashed_secret_is_redacted_whole() {
+        for input in [
+            "export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "curl --client-secret=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY https://x.example.com",
+            "api_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        ] {
+            let out = redact_text(input);
+            assert!(!out.contains("K7MDENG"), "{out}");
+        }
+    }
+
+    #[test]
+    fn hyphenated_random_secrets_in_paths_and_bare_names_are_handled() {
+        let leaked =
+            redact_text("GET https://h.example.com/download/abcd1234-efgh5678-ijkl9012-mnop3456");
+        assert!(!leaked.contains("abcd1234-efgh5678"), "{leaked}");
+        let bare = "cat 0001-pr-governance-migration.md";
+        assert_eq!(redact_text(bare), bare);
+        let reset = "open /reset/4f0c2a9b7d1e3a5c6b8d0e2f4a6c8e0b1d3f5a7c now";
+        assert!(
+            !redact_text(reset).contains("4f0c2a9b"),
+            "{}",
+            redact_text(reset)
+        );
+    }
+
+    #[test]
+    fn ipv6_authority_is_not_mistaken_for_userinfo() {
+        let input = "curl http://[::1]:8080/x@y";
+        assert_eq!(redact_text(input), input);
     }
 }
