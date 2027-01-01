@@ -20,6 +20,7 @@ mod egress_cmd;
 mod evidence_plan_cmd;
 mod experiment_ux;
 mod feedback_cmd;
+mod graph_resolution;
 mod guarded_write;
 mod launchd_plist;
 mod receipt_cmd;
