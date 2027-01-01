@@ -1637,6 +1637,42 @@ pub(crate) enum PolicyIngest {
     Dropped,
 }
 
+/// Installs a freshly loaded policy cache into `state.policy`, or -- when the
+/// reload failed -- fails closed and reports `Dropped` (FORNX-551).
+///
+/// The ingest itself may already be durably applied (a revocation is enforced
+/// at the store whenever a bundle is submitted), but the in-memory snapshot is
+/// then older than the store, so a poll cycle must not report `ok`. The usable
+/// set is cleared so enforcement falls back to the baseline rather than
+/// serving a policy that may have just been revoked.
+async fn apply_policy_reload(
+    state: &AppState,
+    loaded: Result<fornax_store::policy_cache::PolicyCacheLoad, fornax_store::StoreError>,
+    clear_last_rejection: bool,
+    what: &str,
+) -> PolicyIngest {
+    match loaded {
+        Ok(load) => {
+            let mut policy = state.policy.write().await;
+            policy.state = load.state;
+            policy.usable = load.usable;
+            policy.loaded_slot = load.loaded_slot;
+            policy.diagnostics = load.diagnostics;
+            if clear_last_rejection {
+                policy.last_rejection = None;
+            }
+            PolicyIngest::Processed
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "failed to reload policy cache after {what}");
+            let mut policy = state.policy.write().await;
+            policy.usable.clear();
+            policy.loaded_slot = None;
+            PolicyIngest::Dropped
+        }
+    }
+}
+
 async fn handle_policy_bundle_ingest(state: &AppState, envelope_bytes: Vec<u8>) -> PolicyIngest {
     let Some(trusted) = state.trust.as_ref() else {
         tracing::warn!(
@@ -1662,20 +1698,9 @@ async fn handle_policy_bundle_ingest(state: &AppState, envelope_bytes: Vec<u8>) 
     match outcome {
         ActivationOutcome::Activated { generation, .. }
         | ActivationOutcome::Confirmed { generation, .. } => {
-            match state.store.load_policy_cache(Some(trusted), now).await {
-                Ok(load) => {
-                    let mut policy = state.policy.write().await;
-                    policy.state = load.state;
-                    policy.usable = load.usable;
-                    policy.loaded_slot = load.loaded_slot;
-                    policy.diagnostics = load.diagnostics;
-                    policy.last_rejection = None;
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to reload policy cache after activation");
-                }
-            }
+            let loaded = state.store.load_policy_cache(Some(trusted), now).await;
             tracing::info!(generation, "policy bundle activated/confirmed");
+            return apply_policy_reload(state, loaded, true, "activation").await;
         }
         ActivationOutcome::Rejected {
             rejection,
@@ -1746,27 +1771,22 @@ async fn handle_policy_revocation_ingest(
             new_entry_count,
             ..
         } => {
-            match state.store.load_policy_cache(Some(trusted), now).await {
-                Ok(load) => {
-                    let mut policy = state.policy.write().await;
-                    policy.state = load.state;
-                    policy.usable = load.usable;
-                    policy.loaded_slot = load.loaded_slot;
-                    policy.diagnostics = load.diagnostics;
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "failed to reload policy cache after revocation");
-                }
-            }
+            let loaded = state.store.load_policy_cache(Some(trusted), now).await;
             tracing::info!(
                 issuer,
                 sequence,
                 new_entry_count,
                 "policy revocation list applied"
             );
+            return apply_policy_reload(state, loaded, false, "revocation").await;
         }
         RevocationIngestOutcome::AlreadyCurrent { issuer, sequence } => {
             tracing::info!(issuer, sequence, "policy revocation list already current");
+            // Reload here too, so a cycle after a failed refresh repairs the
+            // in-memory snapshot instead of leaving it stale (FORNX-551).
+            let loaded = state.store.load_policy_cache(Some(trusted), now).await;
+            return apply_policy_reload(state, loaded, false, "an already-current revocation")
+                .await;
         }
         RevocationIngestOutcome::Rejected { rejection } => {
             // Best-effort re-derivation of the candidate's payload_digest,
@@ -3870,6 +3890,51 @@ fn html_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FORNX-551: a failed reload after an applied ingest is a failure, not
+    /// `Processed`, and the in-memory usable set fails closed.
+    #[tokio::test]
+    async fn a_failed_policy_reload_is_dropped_and_fails_closed() {
+        let state = test_state().await;
+        {
+            let mut policy = state.policy.write().await;
+            policy.loaded_slot = Some(CacheSlotKind::Active);
+        }
+        let failed = Err(fornax_store::StoreError::Db(sqlx::Error::PoolClosed));
+        assert_eq!(
+            apply_policy_reload(&state, failed, true, "test").await,
+            PolicyIngest::Dropped
+        );
+        let policy = state.policy.read().await;
+        assert!(policy.usable.is_empty());
+        assert_eq!(
+            policy.loaded_slot, None,
+            "a stale slot must not stay loaded"
+        );
+    }
+
+    /// A successful reload installs the snapshot and is `Processed`; a later
+    /// success repairs what a failure cleared.
+    #[tokio::test]
+    async fn a_successful_policy_reload_installs_the_snapshot_and_repairs() {
+        let state = test_state().await;
+        let failed = Err(fornax_store::StoreError::Db(sqlx::Error::PoolClosed));
+        assert_eq!(
+            apply_policy_reload(&state, failed, false, "test").await,
+            PolicyIngest::Dropped
+        );
+        let load = state
+            .store
+            .load_policy_cache(None, Utc::now())
+            .await
+            .expect("empty cache loads");
+        let slot = load.loaded_slot;
+        assert_eq!(
+            apply_policy_reload(&state, Ok(load), true, "test").await,
+            PolicyIngest::Processed
+        );
+        assert_eq!(state.policy.read().await.loaded_slot, slot);
+    }
     use fornax_types::Finding;
 
     /// FORNX-538: an unidentified handoff downgrades every session only
