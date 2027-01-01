@@ -456,6 +456,59 @@ async fn verify_and_store(
         }
     }
 
+    // Receipts are append-only evidence: never replace or roll one back, and
+    // never bootstrap the device identity from a receipt the local ledger
+    // cannot vouch for.
+    match state.store.latest_audit_checkpoint_receipt().await {
+        Ok(Some(latest)) => {
+            let seq = verified.checkpoint_seq();
+            if seq <= latest.checkpoint_seq {
+                let same = seq == latest.checkpoint_seq
+                    && latest.head_ledger_seq == verified.head().ledger_seq
+                    && latest.head_entry_hash == verified.head().entry_hash;
+                if same {
+                    tracing::info!(
+                        checkpoint_seq = seq,
+                        "audit checkpoint: receipt already stored; nothing to adopt"
+                    );
+                } else {
+                    tracing::error!(
+                        checkpoint_seq = seq,
+                        local_latest_seq = latest.checkpoint_seq,
+                        "audit checkpoint: the cloud's receipt contradicts or rolls back a \
+                         stored one (equivocation); refusing to store it"
+                    );
+                }
+                return false;
+            }
+        }
+        Ok(None) => {
+            // No anchor yet. A reconciled receipt has no echo check, so it must
+            // name a head this device's own ledger actually contains.
+            if expect_head.is_none() {
+                let head = verified.head();
+                let bound = match state.store.audit_events().await {
+                    Ok(events) => events
+                        .iter()
+                        .any(|e| e.seq == head.ledger_seq && e.entry_hash == head.entry_hash),
+                    Err(_) => false,
+                };
+                if !bound {
+                    tracing::error!(
+                        "audit checkpoint: the cloud's latest receipt names a head this \
+                         device's ledger does not contain and there is no stored receipt to \
+                         anchor it; refusing to adopt it (operator action needed)"
+                    );
+                    return false;
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "audit checkpoint: failed to read latest receipt");
+            return false;
+        }
+    }
+
     let Ok(envelope_json) = String::from_utf8(body) else {
         tracing::warn!("audit checkpoint: verified response body was not valid UTF-8");
         return false;
@@ -689,18 +742,18 @@ mod tests {
     }
 
     /// A countersigned envelope for `seq` attesting an arbitrary head.
-    fn signed_envelope(seq: u64, head_seq: i64) -> Vec<u8> {
+    fn signed_envelope(seq: u64, head_seq: i64, head_hash: &str, device: &str) -> Vec<u8> {
         let (key, _) = test_trust();
         let payload = fornax_types::AuditCheckpointPayload {
             checkpoint_schema_version: fornax_types::AUDIT_CHECKPOINT_SCHEMA_VERSION,
             issuer: "fornax-cloud:org-1".to_string(),
-            device_id: DEVICE.to_string(),
+            device_id: device.to_string(),
             checkpoint_seq: seq,
             issued_at: "2026-09-03T00:00:05Z".to_string(),
             observed_at: "2026-09-03T00:00:00Z".to_string(),
             head: LedgerHead {
                 ledger_seq: head_seq,
-                entry_hash: format!("sha256:{}", "a".repeat(64)),
+                entry_hash: head_hash.to_string(),
             },
             device_reported_chain_status: DeviceReportedChainStatus {
                 status: "valid".to_string(),
@@ -797,40 +850,42 @@ mod tests {
         assert_eq!(connections(&accepted), 0);
     }
 
+    async fn tail_of(state: &AppState) -> (i64, String) {
+        let events = state.store.audit_events().await.unwrap();
+        let tail = events.last().expect("non-empty ledger");
+        (tail.seq, tail.entry_hash.clone())
+    }
+
+    fn both(addr: std::net::SocketAddr) -> [String; 2] {
+        [
+            format!("http://{addr}/checkpoints"),
+            format!("http://{addr}/checkpoints/latest"),
+        ]
+    }
+
+    async fn latest_receipt(state: &AppState) -> Option<fornax_store::AuditCheckpointReceipt> {
+        state.store.latest_audit_checkpoint_receipt().await.unwrap()
+    }
+
     /// FORNX-546: a 409 (cloud is ahead of this device's last stored receipt)
     /// adopts the cloud's latest signed receipt, so the next sequence is
     /// `latest + 1`. The `/latest` GET is authorized like the submit URL.
     #[tokio::test]
     async fn a_409_adopts_the_clouds_latest_receipt() {
-        let (addr, seen) = conflict_server(signed_envelope(5, 5)).await;
         let state = state_with_ledger().await;
-        authorize(
-            &state,
-            &[
-                format!("http://{addr}/checkpoints"),
-                format!("http://{addr}/checkpoints/latest"),
-            ],
-        )
-        .await;
-        assert!(state
-            .store
-            .latest_audit_checkpoint_receipt()
-            .await
-            .unwrap()
-            .is_none());
+        let (seq, hash) = tail_of(&state).await;
+        let (addr, seen) = conflict_server(signed_envelope(5, seq, &hash, DEVICE)).await;
+        authorize(&state, &both(addr)).await;
+        assert!(latest_receipt(&state).await.is_none());
 
         run_cycle(&state, addr, true).await;
 
-        let latest = state
-            .store
-            .latest_audit_checkpoint_receipt()
+        let latest = latest_receipt(&state)
             .await
-            .unwrap()
             .expect("the cloud's latest receipt is stored");
         assert_eq!(latest.checkpoint_seq, 5, "next submission will be seq 6");
-        let seen = seen.lock().unwrap().clone();
         assert_eq!(
-            seen,
+            seen.lock().unwrap().clone(),
             vec!["POST /checkpoints", "GET /checkpoints/latest"],
             "POST first, then exactly one reconcile GET"
         );
@@ -840,42 +895,73 @@ mod tests {
     /// authorized, the `/latest` GET is never sent and nothing is stored.
     #[tokio::test]
     async fn reconciliation_needs_its_own_egress_authorization() {
-        let (addr, seen) = conflict_server(signed_envelope(5, 5)).await;
         let state = state_with_ledger().await;
+        let (seq, hash) = tail_of(&state).await;
+        let (addr, seen) = conflict_server(signed_envelope(5, seq, &hash, DEVICE)).await;
         authorize(&state, &[format!("http://{addr}/checkpoints")]).await;
         run_cycle(&state, addr, true).await;
         assert_eq!(seen.lock().unwrap().clone(), vec!["POST /checkpoints"]);
-        assert!(state
-            .store
-            .latest_audit_checkpoint_receipt()
-            .await
-            .unwrap()
-            .is_none());
+        assert!(latest_receipt(&state).await.is_none());
     }
 
-    /// A reconciled receipt from the wrong key is refused, not stored.
+    /// A reconciled receipt that fails signature verification is not stored.
     #[tokio::test]
     async fn a_latest_receipt_that_fails_verification_is_not_stored() {
-        let mut bad = signed_envelope(5, 5);
+        let state = state_with_ledger().await;
+        let (seq, hash) = tail_of(&state).await;
+        let mut bad = signed_envelope(5, seq, &hash, DEVICE);
         let i = bad.len() / 2;
         bad[i] ^= 0x01;
         let (addr, _seen) = conflict_server(bad).await;
-        let state = state_with_ledger().await;
-        authorize(
-            &state,
-            &[
-                format!("http://{addr}/checkpoints"),
-                format!("http://{addr}/checkpoints/latest"),
-            ],
-        )
-        .await;
+        authorize(&state, &both(addr)).await;
         run_cycle(&state, addr, true).await;
-        assert!(state
-            .store
-            .latest_audit_checkpoint_receipt()
-            .await
-            .unwrap()
-            .is_none());
+        assert!(latest_receipt(&state).await.is_none());
+    }
+
+    /// With no stored receipt to anchor it, a validly signed `/latest` for a
+    /// head this device's ledger does not contain (another device's receipt,
+    /// or one from a different history) must not become the identity anchor.
+    #[tokio::test]
+    async fn an_unbound_latest_receipt_cannot_bootstrap_the_device_anchor() {
+        let state = state_with_ledger().await;
+        let foreign = format!("sha256:{}", "b".repeat(64));
+        let other = "00000000-0000-4000-8000-000000000001";
+        let (addr, _seen) = conflict_server(signed_envelope(9, 999, &foreign, other)).await;
+        authorize(&state, &both(addr)).await;
+        run_cycle(&state, addr, true).await;
+        assert!(latest_receipt(&state).await.is_none());
+    }
+
+    /// Stored receipts are append-only evidence: a later `/latest` at the same
+    /// or a lower sequence with a different head is refused, and another
+    /// device's receipt is refused against the stored anchor.
+    #[tokio::test]
+    async fn stored_receipts_are_never_overwritten_or_rolled_back() {
+        let state = state_with_ledger().await;
+        let (seq, hash) = tail_of(&state).await;
+        let (addr, _s) = conflict_server(signed_envelope(5, seq, &hash, DEVICE)).await;
+        authorize(&state, &both(addr)).await;
+        run_cycle(&state, addr, true).await;
+        let stored = latest_receipt(&state).await.expect("seq 5 adopted");
+        assert_eq!(stored.checkpoint_seq, 5);
+
+        let forged = format!("sha256:{}", "c".repeat(64));
+        let other = "00000000-0000-4000-8000-000000000001";
+        for (envelope, why) in [
+            (
+                signed_envelope(5, seq, &forged, DEVICE),
+                "same seq, different head",
+            ),
+            (signed_envelope(3, seq, &hash, DEVICE), "lower seq"),
+            (signed_envelope(6, seq, &hash, other), "another device"),
+        ] {
+            let (addr2, _s2) = conflict_server(envelope).await;
+            authorize(&state, &both(addr2)).await;
+            run_cycle(&state, addr2, true).await;
+            let now = latest_receipt(&state).await.unwrap();
+            assert_eq!(now.checkpoint_seq, 5, "{why}: must not advance");
+            assert_eq!(now.head_entry_hash, hash, "{why}: must not overwrite");
+        }
     }
 
     #[test]
