@@ -499,6 +499,7 @@ pub fn redact_text(input: &str) -> String {
                 return "[REDACTED: possible secret assignment]".to_string();
             }
             let mut previous_names_credential = false;
+            let mut previous_ambiguous_credential = false;
             redact_url_userinfo(line)
                 .split_whitespace()
                 .map(|token| {
@@ -507,7 +508,13 @@ pub fn redact_text(input: &str) -> String {
                     // only a directory in a path (`/etc/auth/key/...`) does not count here; path
                     // components after such a word are handled in `redact_run`.
                     // A lone operator (`token = <v>`, `key => <v>`) carries the context across.
+                    // It also turns a bare ambiguous word (`pat = <v>`, `auth : <v>`) into an
+                    // assignment name, exactly like the attached forms `pat=<v>` / `auth:<v>`.
                     if token.chars().all(|c| matches!(c, '=' | ':' | '>')) {
+                        if previous_ambiguous_credential {
+                            previous_names_credential = true;
+                            previous_ambiguous_credential = false;
+                        }
                         return token.to_string();
                     }
                     let in_token = token_names_credential(token);
@@ -519,6 +526,8 @@ pub fn redact_text(input: &str) -> String {
                         || !is_ambiguous_credential_word(token);
                     previous_names_credential = in_token
                         || (introduces_value && !token.contains('/') && names_a_credential(token));
+                    previous_ambiguous_credential =
+                        !introduces_value && !token.contains('/') && names_a_credential(token);
                     redact_token(token, exempt_ids)
                 })
                 .collect::<Vec<_>>()
@@ -1024,6 +1033,10 @@ mod tests {
             format!("{{\"id\":1,\"access_token\":\"{sha}\"}}"),
             format!("{{\"id\":1,\"secret\":\"{uuid}\"}}"),
             format!("{{\"id\":1,\"x-api-key\":\"{uuid}\"}}"),
+            format!("pat = {sha}"),
+            format!("auth : {uuid}"),
+            format!("key = \"{uuid}\""),
+            format!("otp => {uuid}"),
         ] {
             let out = redact_text(&input);
             assert!(
@@ -1034,5 +1047,9 @@ mod tests {
         // ids stay when no credential is named
         let keep = format!("{{\"id\":1,\"commit\":\"{sha}\",\"session\":\"{uuid}\"}}");
         assert_eq!(redact_text(&keep), keep);
+        // a bare ambiguous word with no operator is not an assignment name
+        for keep in [format!("git reset {sha}"), format!("cd auth {sha}")] {
+            assert_eq!(redact_text(&keep), keep);
+        }
     }
 }
