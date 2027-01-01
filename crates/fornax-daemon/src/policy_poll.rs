@@ -1243,6 +1243,88 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
+    // Handler-level failure paths (FORNX-551): an ingest that cannot be
+    // applied must be `Dropped` (the poller then reports a non-ok cycle),
+    // never `Processed`.
+    // -----------------------------------------------------------------
+
+    /// With no trust store nothing can be verified, so both ingest handlers
+    /// drop and leave the in-memory snapshot untouched.
+    #[tokio::test]
+    async fn ingest_without_a_trust_store_is_dropped_by_both_handlers() {
+        let key = signing_key(1);
+        let fixture = test_fixture(None).await;
+        let (bundle, digest) =
+            build_bundle_envelope("k1", &key, "cloud-1", 1, "org-1", uuid::Uuid::new_v4());
+        let revocation = build_revocation_envelope("k1", &key, "cloud-1", 1, &digest);
+
+        let bundle_bytes = serde_json::to_vec(&bundle).unwrap();
+        let revocation_bytes = serde_json::to_vec(&revocation).unwrap();
+        assert_eq!(
+            crate::handle_policy_bundle_ingest(&fixture.state, bundle_bytes).await,
+            crate::PolicyIngest::Dropped
+        );
+        assert_eq!(
+            crate::handle_policy_revocation_ingest(&fixture.state, revocation_bytes).await,
+            crate::PolicyIngest::Dropped
+        );
+        let policy = fixture.state.policy.read().await;
+        assert!(policy.usable.is_empty());
+        assert_eq!(policy.loaded_slot, None);
+    }
+
+    /// A validly signed envelope that the store cannot apply (its pool is
+    /// closed) is `Dropped` by both handlers, not `Processed`.
+    #[tokio::test]
+    async fn ingest_that_the_store_cannot_apply_is_dropped_by_both_handlers() {
+        let key = signing_key(1);
+        let fixture = test_fixture(Some(build_trust_store("k1", &key))).await;
+        let (bundle, digest) =
+            build_bundle_envelope("k1", &key, "cloud-1", 1, "org-1", uuid::Uuid::new_v4());
+        let revocation = build_revocation_envelope("k1", &key, "cloud-1", 1, &digest);
+        fixture.state.store.clone().close().await;
+
+        let bundle_bytes = serde_json::to_vec(&bundle).unwrap();
+        let revocation_bytes = serde_json::to_vec(&revocation).unwrap();
+        assert_eq!(
+            crate::handle_policy_bundle_ingest(&fixture.state, bundle_bytes).await,
+            crate::PolicyIngest::Dropped
+        );
+        assert_eq!(
+            crate::handle_policy_revocation_ingest(&fixture.state, revocation_bytes).await,
+            crate::PolicyIngest::Dropped
+        );
+    }
+
+    /// Control: the same envelopes are `Processed` when the store works, so
+    /// the two tests above fail because of the fault and not the fixtures.
+    #[tokio::test]
+    async fn the_same_envelopes_are_processed_when_the_store_works() {
+        let key = signing_key(1);
+        let fixture = test_fixture(Some(build_trust_store("k1", &key))).await;
+        let (bundle, digest) =
+            build_bundle_envelope("k1", &key, "cloud-1", 1, "org-1", uuid::Uuid::new_v4());
+        let revocation = build_revocation_envelope("k1", &key, "cloud-1", 1, &digest);
+
+        let bundle_bytes = serde_json::to_vec(&bundle).unwrap();
+        let revocation_bytes = serde_json::to_vec(&revocation).unwrap();
+        assert_eq!(
+            crate::handle_policy_bundle_ingest(&fixture.state, bundle_bytes).await,
+            crate::PolicyIngest::Processed
+        );
+        // Processed alone also covers a rejected envelope: the bundle must
+        // really have activated, or the fault tests above prove nothing.
+        assert!(
+            fixture.state.policy.read().await.loaded_slot.is_some(),
+            "the control bundle must activate and load"
+        );
+        assert_eq!(
+            crate::handle_policy_revocation_ingest(&fixture.state, revocation_bytes).await,
+            crate::PolicyIngest::Processed
+        );
+    }
+
+    // -----------------------------------------------------------------
     // Scenario tests
     // -----------------------------------------------------------------
 
