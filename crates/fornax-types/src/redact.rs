@@ -209,4 +209,78 @@ mod tests {
             "[REDACTED: possible secret assignment]"
         );
     }
+
+    // ---- FORNX-545: secrets inside URLs/quotes/long tokens; keep SHAs, UUIDs, paths ----
+
+    const SECRET_43: &str = "zqT9v2Lk8pXwR4nHc7bEaMdJ1sYuF6oQ3iZgN0tKrV5";
+
+    #[test]
+    #[ignore = "FORNX-545: not fixed yet"]
+    fn redacts_a_token_embedded_in_a_url_userinfo() {
+        let out = redact_text("git push https://x-access-token:ghp_abcdefghijklmnopqrstuvwxyz0123456789@github.com/org/repo.git main");
+        assert!(!out.contains("ghp_"), "{out}");
+        assert!(out.contains("github.com/org/repo.git"), "{out}");
+    }
+
+    #[test]
+    #[ignore = "FORNX-545: not fixed yet"]
+    fn redacts_a_short_password_in_url_userinfo() {
+        let out = redact_text("curl https://user:hunter2@example.com/path?x=1");
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(out.contains("example.com/path?x=1"), "{out}");
+    }
+
+    #[test]
+    #[ignore = "FORNX-545: not fixed yet"]
+    fn redacts_quoted_and_json_embedded_values() {
+        let quoted = redact_text(&format!(
+            "curl -H \"Authorization: Bearer {SECRET_43}\" https://example.com"
+        ));
+        assert!(!quoted.contains(SECRET_43), "{quoted}");
+        let json = redact_text(&format!("{{\"api_key\":\"{SECRET_43}\",\"n\":1}}"));
+        assert!(!json.contains(SECRET_43), "{json}");
+        assert!(json.contains("api_key"), "{json}");
+    }
+
+    #[test]
+    #[ignore = "FORNX-545: not fixed yet"]
+    fn redacts_tokens_longer_than_200_bytes() {
+        let jwt = format!(
+            "eyJhbGciOiJIUzI1NiJ9.{}.{}",
+            "a1B2c3D4e5".repeat(20),
+            "z9Y8x7W6v5".repeat(10)
+        );
+        assert!(jwt.len() > 200);
+        let out = redact_text(&format!("token {jwt} end"));
+        assert!(!out.contains("a1B2c3D4e5"), "{out}");
+        assert!(out.contains("end"), "{out}");
+    }
+
+    #[test]
+    #[ignore = "FORNX-545: not fixed yet"]
+    fn redacts_a_slash_bearing_base64_secret_and_a_secret_path_component() {
+        let aws = redact_text("secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY1");
+        assert!(!aws.contains("wJalrXUtnFEMI"), "{aws}");
+        let path = redact_text(&format!("cat /tmp/{SECRET_43}/file.txt"));
+        assert!(!path.contains(SECRET_43), "{path}");
+        assert!(path.contains("/tmp/"), "{path}");
+        assert!(path.contains("/file.txt"), "{path}");
+    }
+
+    #[test]
+    #[ignore = "FORNX-545: not fixed yet"]
+    fn preserves_commit_shas_uuids_and_ordinary_paths() {
+        let sha = "4f0c2a9b7d1e3a5c6b8d0e2f4a6c8e0b1d3f5a7c";
+        assert_eq!(sha.len(), 40);
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let path = "/Users/alice/project2/crates/fornax-types/src/redact.rs";
+        let input = format!(
+            "commit {sha} session {uuid} edited {path} and ./target2/debug/build-123abc/out"
+        );
+        assert_eq!(redact_text(&input), input);
+        let v = redact_json(&serde_json::json!({ "head": sha, "session": uuid, "file": path }));
+        assert_eq!(v["head"], sha);
+        assert_eq!(v["session"], uuid);
+        assert_eq!(v["file"], path);
+    }
 }
