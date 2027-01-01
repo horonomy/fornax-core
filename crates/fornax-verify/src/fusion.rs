@@ -880,6 +880,46 @@ fn projected_id(finding_id: Uuid, tag: &str) -> Uuid {
     )
 }
 
+/// Which graph [`graph_or_projection`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphSource {
+    /// The persisted evidence graph had at least one link or missing-evidence
+    /// note.
+    Graph,
+    /// The persisted graph was empty, so [`project_graph`] ran over the claim's
+    /// findings.
+    Projected,
+}
+
+impl GraphSource {
+    /// The tag `GET /api/fusion` reports as `graph_source`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GraphSource::Graph => "graph",
+            GraphSource::Projected => "projected",
+        }
+    }
+}
+
+/// The one rule for which graph fusion runs over: the persisted `real` graph
+/// when it has any link or missing-evidence note, else [`project_graph`] over
+/// the claim's `findings`. Nothing on the live claim path writes graph rows
+/// yet, so the fallback is today's actual production path; every consumer that
+/// fuses a claim (daemon `compute_fusion`, `fornax receipt issue`,
+/// `fornax corpus mine`) uses this so they cannot disagree about it.
+/// `findings` may hold other claims' rows; [`project_graph`] filters.
+pub fn graph_or_projection(
+    real: EvidenceGraph,
+    claim: &Claim,
+    findings: &[Finding],
+) -> (EvidenceGraph, GraphSource) {
+    if real.links.is_empty() && real.missing.is_empty() {
+        (project_graph(claim, findings), GraphSource::Projected)
+    } else {
+        (real, GraphSource::Graph)
+    }
+}
+
 /// Build an in-memory [`EvidenceGraph`] projection from today's existing
 /// `Finding`s (FORNX-93) — pure, never persisted. This is what makes
 /// [`BaselineFusionPolicy`] testable against real verifier output today,
@@ -1872,6 +1912,53 @@ mod fusion_tests {
             rationale: "test rationale".to_string(),
             computed_at: "2026-01-01T00:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn graph_or_projection_prefers_a_non_empty_real_graph() {
+        let c = claim();
+        let ev = evidence(EvidenceKind::ExitCode, "2026-01-01T00:00:00Z");
+        let real = EvidenceGraph {
+            links: vec![EvidenceLink {
+                id: Uuid::new_v4(),
+                session_id: c.session_id.clone(),
+                claim_id: c.id,
+                evidence_id: ev.id,
+                relation: EvidenceRelation::Contradicts,
+                linked_at: "2026-01-01T00:00:00Z".to_string(),
+            }],
+            missing: vec![],
+        };
+        // A Verified finding must not override the persisted graph.
+        let f = finding(c.id, Verdict::Verified, vec![ev.id], "v");
+        let (graph, source) = graph_or_projection(real.clone(), &c, &[f]);
+        assert_eq!(source, GraphSource::Graph);
+        assert_eq!(source.as_str(), "graph");
+        assert_eq!(graph.links.len(), 1);
+        assert_eq!(graph.links[0].relation, EvidenceRelation::Contradicts);
+    }
+
+    #[test]
+    fn graph_or_projection_projects_findings_when_the_real_graph_is_empty() {
+        let c = claim();
+        let ev = evidence(EvidenceKind::ExitCode, "2026-01-01T00:00:00Z");
+        let f = finding(c.id, Verdict::Verified, vec![ev.id], "v");
+        let (graph, source) = graph_or_projection(EvidenceGraph::default(), &c, &[f]);
+        assert_eq!(source, GraphSource::Projected);
+        assert_eq!(source.as_str(), "projected");
+        assert_eq!(graph.links.len(), 1);
+        assert_eq!(graph.links[0].relation, EvidenceRelation::Supports);
+        assert_eq!(graph.links[0].evidence_id, ev.id);
+    }
+
+    #[test]
+    fn graph_or_projection_ignores_other_claims_findings_and_stays_empty_without_any() {
+        let c = claim();
+        let other = Uuid::new_v4();
+        let f = finding(other, Verdict::Verified, vec![Uuid::new_v4()], "v");
+        let (graph, source) = graph_or_projection(EvidenceGraph::default(), &c, &[f]);
+        assert_eq!(source, GraphSource::Projected);
+        assert!(graph.links.is_empty() && graph.missing.is_empty());
     }
 
     #[test]
