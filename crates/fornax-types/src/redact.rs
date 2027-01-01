@@ -33,7 +33,7 @@ fn is_uuid(s: &str) -> bool {
             .all(|(n, p)| is_hex_of_len(p, *n))
 }
 
-fn looks_like_generic_high_entropy_secret(s: &str) -> bool {
+fn looks_like_generic_high_entropy_secret(s: &str, exempt_ids: bool) -> bool {
     // Long, unbroken alphanumeric-ish run with no spaces — the shape of an
     // API key/token, not natural-language text. Deliberately conservative:
     // false positives (redacting something benign) are far cheaper than
@@ -43,8 +43,9 @@ fn looks_like_generic_high_entropy_secret(s: &str) -> bool {
         return false;
     }
     // A 40-hex git commit id and a UUID have letters and digits but are
-    // identifiers the Verified/Contradicted claims depend on, not secrets.
-    if is_hex_of_len(s, 40) || is_uuid(s) {
+    // identifiers the Verified/Contradicted claims depend on, not secrets --
+    // unless they sit in a credential context (`exempt_ids == false`).
+    if exempt_ids && (is_hex_of_len(s, 40) || is_uuid(s)) {
         return false;
     }
     let has_digit = s.chars().any(|c| c.is_ascii_digit());
@@ -85,28 +86,91 @@ fn redact_url_userinfo(line: &str) -> String {
             Some(at) => {
                 out.push_str("[REDACTED]");
                 out.push_str(&authority[at..]);
+                rest = after;
             }
-            None => out.push_str(authority),
+            None => {
+                // Fail closed: a password may itself contain `/`, `?`, `#` or quotes, ending the
+                // "strict" authority early. If the authority looks like `user:pass...` (a `:`
+                // followed by a non-numeric port) and a later `@` exists in the same whitespace-
+                // delimited token, treat everything up to that last `@` as userinfo. A legitimate
+                // `@` in a path (`/@scope/pkg`) has no such `user:` prefix and is left alone.
+                let looks_like_userinfo = authority.rsplit_once(':').is_some_and(|(_, port)| {
+                    port.is_empty() || !port.chars().all(|c| c.is_ascii_digit())
+                });
+                let token_end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+                match tail[..token_end].rfind('@') {
+                    Some(at) if looks_like_userinfo => {
+                        out.push_str("[REDACTED]");
+                        out.push_str(&tail[at..token_end]);
+                        rest = &tail[token_end..];
+                    }
+                    _ => {
+                        out.push_str(authority);
+                        rest = after;
+                    }
+                }
+            }
         }
-        rest = after;
     }
     out.push_str(rest);
     out
 }
 
+/// Roots of ordinary filesystem paths. A bare leading `/` is NOT enough to call
+/// a run a path: a base64 secret can start with `/` too, so an unknown root is
+/// judged as a whole run (fail closed).
+const PATH_ROOTS: &[&str] = &[
+    "usr",
+    "Users",
+    "home",
+    "tmp",
+    "var",
+    "etc",
+    "opt",
+    "private",
+    "mnt",
+    "Volumes",
+    "srv",
+    "root",
+    "bin",
+    "sbin",
+    "lib",
+    "lib64",
+    "proc",
+    "sys",
+    "dev",
+    "run",
+    "workspace",
+    "app",
+    "data",
+    "Library",
+    "Applications",
+    "nix",
+    "snap",
+];
+
 fn is_path_like(run: &str) -> bool {
-    run.starts_with('/') || run.starts_with("./") || run.starts_with("../") || run.starts_with("~/")
+    if run.starts_with("./") || run.starts_with("../") || run.starts_with("~/") {
+        return true;
+    }
+    match run.strip_prefix('/') {
+        Some(rest) => {
+            let root = rest.split('/').next().unwrap_or("");
+            PATH_ROOTS.contains(&root)
+        }
+        None => false,
+    }
 }
 
 /// Redact one maximal run of secret-alphabet characters. A path-like run
 /// (`/usr/...`, `./target/...`) is judged one component at a time so ordinary
 /// paths with digits survive and a secret sitting in a path component is still
 /// caught; any other run is judged whole, because base64 secrets contain `/`.
-fn redact_run(run: &str) -> String {
+fn redact_run(run: &str, exempt_ids: bool) -> String {
     if is_path_like(run) {
         run.split('/')
             .map(|component| {
-                if looks_like_generic_high_entropy_secret(component) {
+                if looks_like_generic_high_entropy_secret(component, exempt_ids) {
                     "[REDACTED]"
                 } else {
                     component
@@ -114,18 +178,40 @@ fn redact_run(run: &str) -> String {
             })
             .collect::<Vec<_>>()
             .join("/")
-    } else if looks_like_generic_high_entropy_secret(run) {
+    } else if looks_like_generic_high_entropy_secret(run, exempt_ids) {
         "[REDACTED]".to_string()
     } else {
         run.to_string()
     }
 }
 
+const CREDENTIAL_WORDS: &[&str] = &[
+    "token",
+    "secret",
+    "key",
+    "password",
+    "passwd",
+    "bearer",
+    "authorization",
+    "auth",
+    "credential",
+    "cookie",
+    "session_id",
+];
+
+/// Whether a word (a preceding token, or the text before a value inside a token
+/// such as `"api_key":"`) names a credential. In that context even a 40-hex or
+/// UUID value is treated as a secret.
+fn names_a_credential(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    CREDENTIAL_WORDS.iter().any(|w| lower.contains(w))
+}
+
 /// Redact secret-shaped runs inside a whitespace-delimited token. Quotes,
 /// commas, colons, braces and other punctuation split a token into runs, so
 /// `{"api_key":"<secret>"}` and `Bearer <secret>` inside quotes are caught
 /// while the punctuation around them is kept.
-fn redact_token(token: &str) -> String {
+fn redact_token(token: &str, exempt_ids: bool) -> String {
     if looks_like_github_token(token) {
         return "[REDACTED]".to_string();
     }
@@ -136,14 +222,14 @@ fn redact_token(token: &str) -> String {
             run.push(c);
         } else {
             if !run.is_empty() {
-                out.push_str(&redact_run(&run));
+                out.push_str(&redact_run(&run, exempt_ids));
                 run.clear();
             }
             out.push(c);
         }
     }
     if !run.is_empty() {
-        out.push_str(&redact_run(&run));
+        out.push_str(&redact_run(&run, exempt_ids));
     }
     out
 }
@@ -160,9 +246,35 @@ pub fn redact_text(input: &str) -> String {
             if looks_like_env_secret_assignment(line) {
                 return "[REDACTED: possible secret assignment]".to_string();
             }
+            let mut previous_names_credential = false;
             redact_url_userinfo(line)
                 .split_whitespace()
-                .map(redact_token)
+                .map(|token| {
+                    // Credential context: the previous token (`Bearer <v>`, `--api-key <v>`) or the
+                    // text inside this token before the value (`"api_key":"<v>"`, `token=<v>`).
+                    let in_token = names_a_credential(token);
+                    let exempt_ids = !(previous_names_credential || in_token);
+                    previous_names_credential = in_token;
+                    redact_token(token, exempt_ids)
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Like `redact_text`, but with no identifier exemption (commit ids / UUIDs are redacted too).
+fn redact_text_strict(input: &str) -> String {
+    input
+        .lines()
+        .map(|line| {
+            if looks_like_env_secret_assignment(line) {
+                return "[REDACTED: possible secret assignment]".to_string();
+            }
+            redact_url_userinfo(line)
+                .split_whitespace()
+                .map(|token| redact_token(token, false))
                 .collect::<Vec<_>>()
                 .join(" ")
         })
@@ -176,12 +288,29 @@ pub fn redact_text(input: &str) -> String {
 /// storage — redaction happens at the boundary, once, not re-derived per
 /// downstream consumer.
 pub fn redact_json(value: &Value) -> Value {
+    redact_json_in(value, false)
+}
+
+/// `credential_key`: the enclosing object key names a credential (`api_key`,
+/// `token`, ...), so string values below it get no identifier exemption.
+fn redact_json_in(value: &Value, credential_key: bool) -> Value {
     match value {
+        Value::String(s) if credential_key => Value::String(redact_text_strict(s)),
         Value::String(s) => Value::String(redact_text(s)),
-        Value::Array(items) => Value::Array(items.iter().map(redact_json).collect()),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| redact_json_in(v, credential_key))
+                .collect(),
+        ),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(k, v)| (k.clone(), redact_json(v)))
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        redact_json_in(v, credential_key || names_a_credential(k)),
+                    )
+                })
                 .collect(),
         ),
         other => other.clone(),
@@ -336,5 +465,49 @@ mod tests {
         assert_eq!(v["head"], sha);
         assert_eq!(v["session"], uuid);
         assert_eq!(v["file"], path);
+    }
+
+    #[test]
+    fn redacts_userinfo_whose_password_contains_url_delimiters() {
+        for pw in ["pa/ss", "pa?ss", "pa#ss", "pa\"ss"] {
+            let out = redact_text(&format!(
+                "git clone https://user:{pw}word@example.com/r.git now"
+            ));
+            assert!(!out.contains(&format!("{pw}word")), "{out}");
+            assert!(out.contains("@example.com/r.git now"), "{out}");
+        }
+        let scoped = "npm i https://registry.example.com/@scope/pkg/-/pkg-1.0.0.tgz";
+        assert_eq!(redact_text(scoped), scoped);
+        let port = "curl https://example.com:8443/x@y";
+        assert_eq!(redact_text(port), port);
+    }
+
+    #[test]
+    fn a_slash_leading_base64_secret_is_redacted_but_a_known_root_path_is_kept() {
+        let out = redact_text("key /wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY1 used");
+        assert!(!out.contains("wJalrXUtnFEMI"), "{out}");
+        let path = "/usr/local/lib/python3.12/site-packages/pkg2/mod.py";
+        assert_eq!(redact_text(path), path);
+    }
+
+    #[test]
+    fn identifier_shapes_are_redacted_in_a_credential_context() {
+        let sha = "4f0c2a9b7d1e3a5c6b8d0e2f4a6c8e0b1d3f5a7c";
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        for input in [
+            format!("Authorization: Bearer {sha}"),
+            format!("curl --api-key {uuid} https://example.com"),
+            format!("{{\"api_key\":\"{uuid}\"}}"),
+            format!("token={sha} x"),
+        ] {
+            let out = redact_text(&input);
+            assert!(!out.contains(sha) && !out.contains(uuid), "{out}");
+        }
+        let v = redact_json(
+            &serde_json::json!({ "api_key": uuid, "nested": { "token": [sha] }, "head": sha }),
+        );
+        assert_eq!(v["api_key"], "[REDACTED]");
+        assert_eq!(v["nested"]["token"][0], "[REDACTED]");
+        assert_eq!(v["head"], sha);
     }
 }
