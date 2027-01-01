@@ -45,7 +45,7 @@ fn looks_like_generic_high_entropy_secret(s: &str, exempt_ids: bool) -> bool {
     // A 40-hex git commit id and a UUID have letters and digits but are
     // identifiers the Verified/Contradicted claims depend on, not secrets --
     // unless they sit in a credential context (`exempt_ids == false`).
-    if exempt_ids && (is_hex_of_len(s, 40) || is_hex_of_len(s, 64) || is_uuid(s)) {
+    if exempt_ids && (is_hex_of_len(s, 40) || is_uuid(s)) {
         return false;
     }
     let has_digit = s.chars().any(|c| c.is_ascii_digit());
@@ -248,7 +248,7 @@ fn is_name_like(text: &str, exempt_ids: bool) -> bool {
             }
             return true;
         }
-        (exempt_ids && (is_hex_of_len(piece, 40) || is_hex_of_len(piece, 64) || is_uuid(piece)))
+        (exempt_ids && (is_hex_of_len(piece, 40) || is_uuid(piece)))
             || piece.chars().all(|c| c.is_ascii_digit())
             || piece.chars().all(|c| c.is_ascii_lowercase())
     });
@@ -308,7 +308,7 @@ fn redact_run(run: &str, exempt_ids: bool) -> String {
     // In a credential context (`secret_key=<v>`, `Bearer <v>`) the whole run is judged first: a
     // slash-bearing secret must not escape through per-component judging.
     if !exempt_ids
-        && (!run.contains('/') || looks_like_slashed_base64(assigned_value(run)))
+        && !(run.starts_with("//") || is_path_like(assigned_value(run)))
         && looks_like_generic_high_entropy_secret(run, false)
     {
         return "[REDACTED]".to_string();
@@ -408,6 +408,34 @@ fn token_names_credential(token: &str) -> bool {
     }
 }
 
+/// A 64-hex SHA-256 digest with positive digest context (`sha256:<hex>`, `sha256-<hex>`,
+/// `image@sha256:<hex>`). A bare 64-hex run stays redacted.
+fn is_labelled_digest(out_so_far: &str, run: &str, exempt_ids: bool) -> bool {
+    if !exempt_ids {
+        return false;
+    }
+    // Only the last 7 bytes are inspected, so this stays O(1) per run.
+    let bytes = out_so_far.as_bytes();
+    let labelled = bytes.len() >= 7 && {
+        let tail = &bytes[bytes.len() - 7..];
+        tail.eq_ignore_ascii_case(b"sha256:") || tail.eq_ignore_ascii_case(b"sha256-")
+    };
+    (labelled && is_hex_of_len(run, 64))
+        || (run.len() == 71
+            && run.is_char_boundary(7)
+            && run[..7].eq_ignore_ascii_case("sha256-")
+            && is_hex_of_len(&run[7..], 64))
+}
+
+/// Bare words that are ordinary English/command words as often as credential labels
+/// (`git reset <sha>`, `cd auth <sha>`); they set credential context only with a flag or `=`/`:`.
+fn is_ambiguous_credential_word(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "reset" | "auth" | "key" | "keys" | "magic" | "invite" | "otp" | "pat" | "login"
+    )
+}
+
 /// Redact secret-shaped runs inside a whitespace-delimited token. Quotes,
 /// commas, colons, braces and other punctuation split a token into runs, so
 /// `{"api_key":"<secret>"}` and `Bearer <secret>` inside quotes are caught
@@ -423,14 +451,22 @@ fn redact_token(token: &str, exempt_ids: bool) -> String {
             run.push(c);
         } else {
             if !run.is_empty() {
-                out.push_str(&redact_run(&run, exempt_ids));
+                if is_labelled_digest(&out, &run, exempt_ids) {
+                    out.push_str(&run);
+                } else {
+                    out.push_str(&redact_run(&run, exempt_ids));
+                }
                 run.clear();
             }
             out.push(c);
         }
     }
     if !run.is_empty() {
-        out.push_str(&redact_run(&run, exempt_ids));
+        if is_labelled_digest(&out, &run, exempt_ids) {
+            out.push_str(&run);
+        } else {
+            out.push_str(&redact_run(&run, exempt_ids));
+        }
     }
     out
 }
@@ -461,10 +497,7 @@ pub fn redact_text(input: &str) -> String {
                     // a flag, a trailing `=`/`:` or an auth scheme word is.
                     let introduces_value = token.starts_with('-')
                         || token.ends_with(['=', ':'])
-                        || matches!(
-                            token.to_ascii_lowercase().as_str(),
-                            "bearer" | "basic" | "token"
-                        );
+                        || !is_ambiguous_credential_word(token);
                     previous_names_credential = in_token
                         || (introduces_value && !token.contains('/') && names_a_credential(token));
                     redact_token(token, exempt_ids)
@@ -917,5 +950,32 @@ mod tests {
         assert_eq!(redact_text(&format!("sha256:{d}")), format!("sha256:{d}"));
         // flagged value still strict
         assert!(!redact_text(&format!("--token {sha}")).contains(&sha[..12]));
+    }
+
+    #[test]
+    fn strong_credential_words_and_unlabelled_digests_stay_strict() {
+        let sha = "4f0c2a9b7d1e3a5c6b8d0e2f4a6c8e0b1d3f5a7c";
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        assert!(!redact_text(&format!("password {sha}")).contains(&sha[..12]));
+        assert!(!redact_text(&format!("secret_id {uuid}")).contains(&uuid[..8]));
+        let d = "a".repeat(32) + &"1b2c3d4e".repeat(4);
+        assert!(!redact_text(&format!("value {d}")).contains(&d[..16]));
+        assert_eq!(
+            redact_text(&format!("img@sha256:{d}")),
+            format!("img@sha256:{d}")
+        );
+        assert_eq!(redact_text(&format!("sha256-{d}")), format!("sha256-{d}"));
+    }
+
+    #[test]
+    fn slashed_secrets_with_separators_and_dotted_names_are_redacted() {
+        for input in [
+            "db.password=ab1/Cd2_ef3-Gh4.ij5/KL6mn7OP8qr9",
+            "api_key=ab1/Cd2-ef3_Gh4/ij5.KL6mn7OP8qr9st0",
+            "token ab1/Cd2-ef3_Gh4/ij5.KL6mn7OP8qr9st0",
+        ] {
+            let out = redact_text(input);
+            assert!(!out.contains("Gh4"), "{out}");
+        }
     }
 }
