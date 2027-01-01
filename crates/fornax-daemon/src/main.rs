@@ -4315,18 +4315,15 @@ mod tests {
         assert_eq!(caps.provider, Provider::Unknown);
     }
 
-    /// FORNX-485 (F2): pre-verification redaction erases a long, digit-bearing
-    /// absolute path (`redact_json` treats it as a high-entropy token), so the
-    /// stored command evidence reads `[REDACTED] -q` and can no longer bind a
-    /// claim that names the exact path. This pins the accepted semantics:
-    /// storage stays redacted (privacy invariant), a real secret-shaped token
-    /// in the same command is redacted too (negative control), and the
-    /// redacted row never produces a `Verified` verdict for the path-naming
-    /// claim. Path matching itself is covered pre-redaction in
-    /// `fornax-verify` (`an_absolute_path_claim_binds_the_same_absolute_path_row`).
-    /// All values are synthetic.
+    /// FORNX-485 (F2) / FORNX-545: the redactor used to erase a long, digit-bearing
+    /// absolute path (`redact_json` treated it as a high-entropy token), so the
+    /// stored command evidence read `[REDACTED] -q` and could not bind a claim
+    /// that names the exact path. FORNX-545 preserves ordinary paths: the path is
+    /// stored as-is (it carries no credential), a real secret-shaped token in the
+    /// same command is still redacted (negative control), and the exact-path claim
+    /// now binds the stored command evidence. All values are synthetic.
     #[tokio::test]
-    async fn redacted_absolute_path_command_never_verifies_and_secrets_stay_redacted() {
+    async fn absolute_path_command_is_stored_and_secrets_stay_redacted() {
         use fornax_types::sensor::{CollectionMethod, EvidenceSource};
         use fornax_types::{
             CapabilitySignal, EventKind, Evidence, EvidenceKind, Provider, SignalAvailability,
@@ -4425,12 +4422,8 @@ mod tests {
             .map(|row| row.payload["command"].as_str().unwrap_or("").to_string())
             .collect();
         assert!(
-            stored.iter().any(|c| c == "[REDACTED] -q"),
-            "the long absolute path must be stored redacted: {stored:?}"
-        );
-        assert!(
-            stored.iter().all(|c| !c.contains(abs_path)),
-            "the raw absolute path must not be stored in evidence: {stored:?}"
+            stored.iter().any(|c| c == &format!("{abs_path} -q")),
+            "an ordinary absolute path must be stored intact: {stored:?}"
         );
         assert!(
             stored.iter().all(|c| !c.contains(&secret)),
@@ -4450,10 +4443,17 @@ mod tests {
             .iter()
             .find(|f| f.verifier_name.contains("ommand"))
             .expect("a command finding must exist");
-        assert_ne!(
+        // The stored row now names the exact path, so the claim binds it; the row is still only
+        // agent-provider-reported (not independently attested), so the verdict is capped at review.
+        assert_eq!(
             executed.verdict.to_lowercase(),
-            "verified",
-            "redacted path evidence must not verify the exact-path claim: {}",
+            "review",
+            "a preserved exact-path row binds the claim but stays capped at review: {}",
+            executed.rationale
+        );
+        assert!(
+            executed.rationale.contains(abs_path),
+            "the rationale must reference the bound row: {}",
             executed.rationale
         );
     }
@@ -8839,7 +8839,8 @@ mod tests {
             .into_iter()
             .find(|row| row.kind == fornax_types::EventKind::SessionEnd)
             .unwrap();
-        assert_eq!(event.raw["payload"]["turn_id"], "[REDACTED]");
+        // FORNX-545: a UUID is an identifier, not a secret; it is no longer redacted.
+        assert_eq!(event.raw["payload"]["turn_id"], turn.as_str());
         assert!(!event.raw["payload"]["last_agent_message"]
             .as_str()
             .unwrap()
@@ -8991,7 +8992,8 @@ mod tests {
             .into_iter()
             .find(|event| event.kind == fornax_types::EventKind::SessionEnd)
             .unwrap();
-        assert_eq!(event.raw["payload"]["turn_id"], "[REDACTED]");
+        // FORNX-545: a UUID is an identifier, not a secret; it is no longer redacted.
+        assert_eq!(event.raw["payload"]["turn_id"], turn.as_str());
         assert_eq!(
             event.raw["payload"]["last_agent_message"],
             first.claims[0].2
