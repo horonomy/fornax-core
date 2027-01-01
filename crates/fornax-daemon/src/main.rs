@@ -1034,20 +1034,107 @@ struct PendingHandoff {
     /// for the survivor. The count only reaches zero (and the entry is
     /// removed) once every holder for that session has dropped.
     sessions: HashMap<String, usize>,
-    /// Count of in-flight handoffs whose session id isn't known yet (no
-    /// line was processed during the drain phase before the budget
-    /// expired). Scoped globally, not per-session, because there's no
-    /// session id to scope it to yet -- every Claim evaluated while this is
-    /// nonzero is conservatively downgraded, not just claims for one
-    /// session, since the unidentified handoff could belong to any of them.
-    unknown: usize,
+    /// In-flight handoffs whose session id isn't known yet (no line was
+    /// processed during the drain phase before the budget expired), keyed by
+    /// a per-guard id. Scoped globally, not per-session, because there's no
+    /// session id to scope it to yet -- while any entry is live, every Claim
+    /// is conservatively downgraded, since the unidentified handoff could
+    /// belong to any session.
+    ///
+    /// FORNX-538: an entry is live only for a bounded time. `Some(deadline)`
+    /// counts until `deadline` (expiry is checked lazily, never reaped by a
+    /// task); `None` means a line from this connection is being processed
+    /// right now and the entry does not expire. The deadline restarts after
+    /// each line, and the entry moves to `sessions` as soon as a line reveals
+    /// its session, so one idle unidentified connection no longer downgrades
+    /// every session on the host for as long as it stays open.
+    unknown: HashMap<u64, Option<std::time::Instant>>,
+    next_unknown_id: u64,
+}
+
+/// How long an unidentified handed-off connection keeps downgrading claims
+/// without having sent a line. Every producer connects only once it holds a
+/// payload (the Claude hook reads stdin first and gives up after 2 s; Codex
+/// connects after `session_meta`; the opencode bridge connects lazily), so
+/// this only needs to cover the gap between bytes arriving and being read:
+/// 5x [`DRAIN_READ_BUDGET`]. It is counted from the handoff, which follows the
+/// 1 s drain, so about 6 s of silence from connect is tolerated, and a line
+/// still being received (no newline yet) does not pause it. A future adapter that connects early and stays
+/// silent for longer than this reopens the HORO-1712 stale-evidence window
+/// for its own claims, so it must not.
+const UNIDENTIFIED_HANDOFF_TTL: Duration = Duration::from_secs(5);
+
+impl PendingHandoff {
+    fn register_unknown(&mut self, now: std::time::Instant) -> u64 {
+        let id = self.next_unknown_id;
+        self.next_unknown_id += 1;
+        self.unknown
+            .insert(id, Some(now + UNIDENTIFIED_HANDOFF_TTL));
+        id
+    }
+
+    /// A line from unidentified connection `id` is being processed: it does
+    /// not expire while that lasts.
+    fn begin_line(&mut self, id: u64) {
+        if let Some(entry) = self.unknown.get_mut(&id) {
+            *entry = None;
+        }
+    }
+
+    /// The line was processed. If it revealed the session, the connection
+    /// moves to that session's refcount under this one lock (no gap in
+    /// which it counts nowhere); otherwise its idle clock restarts.
+    /// Returns the session the entry was upgraded to, if any.
+    fn end_line(
+        &mut self,
+        id: u64,
+        session_hint: &Option<String>,
+        now: std::time::Instant,
+    ) -> Option<String> {
+        match session_hint {
+            Some(sid) => {
+                if self.unknown.remove(&id).is_some() {
+                    *self.sessions.entry(sid.clone()).or_insert(0) += 1;
+                    return Some(sid.clone());
+                }
+                None
+            }
+            None => {
+                if let Some(entry) = self.unknown.get_mut(&id) {
+                    *entry = Some(now + UNIDENTIFIED_HANDOFF_TTL);
+                }
+                None
+            }
+        }
+    }
+
+    /// Drops one holder of `sid`; the entry goes away with its last holder.
+    fn release_session(&mut self, sid: &str) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.sessions.entry(sid.to_string())
+        {
+            *entry.get_mut() = entry.get().saturating_sub(1);
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+
+    fn may_be_incomplete(&self, session_id: &str, now: std::time::Instant) -> bool {
+        self.sessions.contains_key(session_id)
+            || self
+                .unknown
+                .values()
+                .any(|deadline| deadline.is_none_or(|d| now < d))
+    }
 }
 
 /// Which bucket of `PendingHandoff` a [`HandoffGuard`] is holding a
 /// reservation in.
 enum HandoffToken {
     Session(String),
-    Unknown,
+    /// Id of this guard's entry in `PendingHandoff::unknown`.
+    Unknown(u64),
 }
 
 /// RAII marker for one handed-off connection's "evidence may still be
@@ -1073,6 +1160,10 @@ enum HandoffToken {
 struct HandoffGuard {
     pending: Arc<std::sync::Mutex<PendingHandoff>>,
     token: HandoffToken,
+    /// Further sessions this connection revealed after `token`'s first one
+    /// (one producer process can serve several sessions). Each holds its own
+    /// refcount until this guard drops, so none is left uncovered.
+    extra_sessions: std::collections::HashSet<String>,
 }
 
 impl HandoffGuard {
@@ -1086,15 +1177,45 @@ impl HandoffGuard {
                 *pending.sessions.entry(sid.clone()).or_insert(0) += 1;
                 HandoffToken::Session(sid.clone())
             }
-            None => {
-                pending.unknown += 1;
-                HandoffToken::Unknown
-            }
+            None => HandoffToken::Unknown(pending.register_unknown(std::time::Instant::now())),
         };
         drop(pending);
         Self {
             pending: state.pending_handoff.clone(),
             token,
+            extra_sessions: std::collections::HashSet::new(),
+        }
+    }
+
+    /// FORNX-538: a line is about to be processed; an unidentified guard
+    /// must not expire while it is.
+    fn begin_line(&self) {
+        if let HandoffToken::Unknown(id) = &self.token {
+            lock_pending_handoff(&self.pending).begin_line(*id);
+        }
+    }
+
+    /// FORNX-538: the line was processed. An unidentified guard becomes a
+    /// session guard as soon as `session_hint` is known, or restarts its idle
+    /// clock.
+    fn end_line(&mut self, session_hint: &Option<String>) {
+        let mut pending = lock_pending_handoff(&self.pending);
+        match &self.token {
+            HandoffToken::Unknown(id) => {
+                let upgraded = pending.end_line(*id, session_hint, std::time::Instant::now());
+                drop(pending);
+                if let Some(sid) = upgraded {
+                    self.token = HandoffToken::Session(sid);
+                }
+            }
+            HandoffToken::Session(first) => {
+                // A later line revealed another session on the same connection.
+                if let Some(sid) = session_hint {
+                    if sid != first && self.extra_sessions.insert(sid.clone()) {
+                        *pending.sessions.entry(sid.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
         }
     }
 }
@@ -1103,19 +1224,13 @@ impl Drop for HandoffGuard {
     fn drop(&mut self) {
         let mut pending = lock_pending_handoff(&self.pending);
         match &self.token {
-            HandoffToken::Session(sid) => {
-                if let std::collections::hash_map::Entry::Occupied(mut entry) =
-                    pending.sessions.entry(sid.clone())
-                {
-                    *entry.get_mut() = entry.get().saturating_sub(1);
-                    if *entry.get() == 0 {
-                        entry.remove();
-                    }
-                }
+            HandoffToken::Session(sid) => pending.release_session(sid),
+            HandoffToken::Unknown(id) => {
+                pending.unknown.remove(id);
             }
-            HandoffToken::Unknown => {
-                pending.unknown = pending.unknown.saturating_sub(1);
-            }
+        }
+        for sid in &self.extra_sessions {
+            pending.release_session(sid);
         }
     }
 }
@@ -1137,10 +1252,11 @@ fn lock_pending_handoff(
 
 /// True if a Claim for `session_id` might be evaluated against evidence
 /// that is still incomplete -- either this exact session has a handoff in
-/// flight, or some unidentified session does (see `PendingHandoff::unknown`).
+/// flight, or a recently active unidentified connection does (see
+/// `PendingHandoff::unknown`, which expires).
 fn evidence_may_be_incomplete_for(state: &AppState, session_id: &str) -> bool {
     let pending = lock_pending_handoff(&state.pending_handoff);
-    pending.unknown > 0 || pending.sessions.contains_key(session_id)
+    pending.may_be_incomplete(session_id, std::time::Instant::now())
 }
 
 /// Reads and processes this connection's immediately-available lines, in
@@ -1203,10 +1319,15 @@ async fn continue_connection(
     mut lines: IngestLines,
     mut session_hint: Option<String>,
     state: AppState,
-    _handoff: HandoffGuard,
+    mut handoff: HandoffGuard,
 ) -> anyhow::Result<()> {
     while let Some(line) = lines.next_line().await? {
+        // FORNX-538: an unidentified guard does not expire while a line is
+        // processed (it may be waiting on the turnstile) and is upgraded to
+        // its session as soon as the line reveals it.
+        handoff.begin_line();
         process_line(&state, &line, &mut session_hint).await;
+        handoff.end_line(&session_hint);
     }
     Ok(())
 }
@@ -3750,6 +3871,127 @@ fn html_escape(s: &str) -> String {
 mod tests {
     use super::*;
     use fornax_types::Finding;
+
+    /// FORNX-538: an unidentified handoff downgrades every session only
+    /// until its idle TTL, so one idle connection cannot suppress verdicts
+    /// host-wide for as long as it stays open.
+    #[test]
+    fn unidentified_handoff_blocks_every_session_only_until_ttl() {
+        let mut p = PendingHandoff::default();
+        let t0 = std::time::Instant::now();
+        p.register_unknown(t0);
+        let just_before = t0 + UNIDENTIFIED_HANDOFF_TTL - Duration::from_millis(1);
+        assert!(p.may_be_incomplete("any", t0));
+        assert!(p.may_be_incomplete("other", just_before));
+        assert!(!p.may_be_incomplete("any", t0 + UNIDENTIFIED_HANDOFF_TTL));
+    }
+
+    /// A line being processed (it may be queued on the turnstile) must never
+    /// let the entry expire; the idle clock restarts when the line is done.
+    #[test]
+    fn unidentified_handoff_never_expires_while_a_line_is_in_flight() {
+        let mut p = PendingHandoff::default();
+        let t0 = std::time::Instant::now();
+        let id = p.register_unknown(t0);
+        p.begin_line(id);
+        assert!(p.may_be_incomplete("any", t0 + UNIDENTIFIED_HANDOFF_TTL * 10));
+        let t1 = t0 + UNIDENTIFIED_HANDOFF_TTL * 10;
+        assert_eq!(p.end_line(id, &None, t1), None);
+        assert!(p.may_be_incomplete(
+            "any",
+            t1 + UNIDENTIFIED_HANDOFF_TTL - Duration::from_millis(1)
+        ));
+        assert!(!p.may_be_incomplete("any", t1 + UNIDENTIFIED_HANDOFF_TTL));
+    }
+
+    /// Once a line reveals the session, only that session stays downgraded.
+    #[test]
+    fn unidentified_handoff_upgrades_to_its_learned_session() {
+        let mut p = PendingHandoff::default();
+        let t0 = std::time::Instant::now();
+        let id = p.register_unknown(t0);
+        p.begin_line(id);
+        let upgraded = p.end_line(id, &Some("s1".to_string()), t0);
+        assert_eq!(upgraded.as_deref(), Some("s1"));
+        assert!(p.unknown.is_empty());
+        assert!(p.may_be_incomplete("s1", t0 + UNIDENTIFIED_HANDOFF_TTL * 10));
+        assert!(!p.may_be_incomplete("s2", t0));
+        // A second end_line for the same (already upgraded) id changes nothing.
+        assert_eq!(p.end_line(id, &Some("s1".to_string()), t0), None);
+        assert_eq!(p.sessions.get("s1"), Some(&1));
+    }
+
+    /// An upgrade joins the session's refcount instead of replacing a holder.
+    #[test]
+    fn upgrade_adds_to_an_existing_session_refcount() {
+        let mut p = PendingHandoff::default();
+        let t0 = std::time::Instant::now();
+        p.sessions.insert("s1".to_string(), 1);
+        let id = p.register_unknown(t0);
+        p.end_line(id, &Some("s1".to_string()), t0);
+        assert_eq!(p.sessions.get("s1"), Some(&2));
+    }
+
+    /// The guard upgrades in place and its Drop releases the right bucket.
+    #[test]
+    fn guard_upgrade_and_drop_leave_no_residue() {
+        let pending = Arc::new(std::sync::Mutex::new(PendingHandoff::default()));
+        let id = lock_pending_handoff(&pending).register_unknown(std::time::Instant::now());
+        let mut guard = HandoffGuard {
+            pending: pending.clone(),
+            token: HandoffToken::Unknown(id),
+            extra_sessions: std::collections::HashSet::new(),
+        };
+        guard.begin_line();
+        guard.end_line(&Some("s1".to_string()));
+        assert!(matches!(&guard.token, HandoffToken::Session(s) if s == "s1"));
+        drop(guard);
+        let p = lock_pending_handoff(&pending);
+        assert!(p.unknown.is_empty() && p.sessions.is_empty());
+    }
+
+    /// One connection can serve several sessions (an opencode process that
+    /// switches sessions): every session it reveals stays covered until the
+    /// guard drops, not only the first.
+    #[test]
+    fn a_connection_that_reveals_a_second_session_keeps_both_covered() {
+        let pending = Arc::new(std::sync::Mutex::new(PendingHandoff::default()));
+        let now = std::time::Instant::now();
+        let id = lock_pending_handoff(&pending).register_unknown(now);
+        let mut guard = HandoffGuard {
+            pending: pending.clone(),
+            token: HandoffToken::Unknown(id),
+            extra_sessions: std::collections::HashSet::new(),
+        };
+        guard.end_line(&Some("s1".to_string()));
+        guard.end_line(&Some("s2".to_string()));
+        // Repeating either session must not add another holder.
+        guard.end_line(&Some("s2".to_string()));
+        guard.end_line(&Some("s1".to_string()));
+        {
+            let p = lock_pending_handoff(&pending);
+            assert!(p.may_be_incomplete("s1", now + UNIDENTIFIED_HANDOFF_TTL * 10));
+            assert!(p.may_be_incomplete("s2", now + UNIDENTIFIED_HANDOFF_TTL * 10));
+            assert!(!p.may_be_incomplete("s3", now));
+            assert_eq!(p.sessions.get("s2"), Some(&1));
+        }
+        drop(guard);
+        let p = lock_pending_handoff(&pending);
+        assert!(p.sessions.is_empty() && p.unknown.is_empty());
+    }
+
+    /// A guard dropped while still unidentified removes its own entry.
+    #[test]
+    fn dropping_an_unidentified_guard_removes_its_entry() {
+        let pending = Arc::new(std::sync::Mutex::new(PendingHandoff::default()));
+        let id = lock_pending_handoff(&pending).register_unknown(std::time::Instant::now());
+        drop(HandoffGuard {
+            pending: pending.clone(),
+            token: HandoffToken::Unknown(id),
+            extra_sessions: std::collections::HashSet::new(),
+        });
+        assert!(lock_pending_handoff(&pending).unknown.is_empty());
+    }
 
     #[test]
     fn rate_limited_warn_emits_first_event_with_zero_suppressed() {

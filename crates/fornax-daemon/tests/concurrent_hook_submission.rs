@@ -1311,3 +1311,171 @@ async fn second_concurrent_handoff_for_the_same_session_keeps_claims_downgraded_
 
     drop(conn_c);
 }
+
+// ---------------------------------------------------------------------------
+// FORNX-538: an unidentified handed-off connection must not downgrade every
+// session on the host for as long as it stays open.
+// ---------------------------------------------------------------------------
+
+/// Seeds `session` with a persisted failing `exit_code=1` evidence row and its
+/// event (so a later "All tests passed" claim resolves `contradicted` unless
+/// the daemon downgrades it), and returns the event id the claim can cite.
+async fn seed_failing_evidence(daemon: &DaemonHandle, store: &Store, session: &str) -> Uuid {
+    let now = chrono::Utc::now().to_rfc3339();
+    let event_id = Uuid::new_v4();
+    let event = AgentEvent {
+        id: event_id,
+        session_id: session.to_string(),
+        provider: Provider::ClaudeCode,
+        kind: EventKind::PostToolUse,
+        observed_at: now.clone(),
+        tool_name: Some("Bash".to_string()),
+        tool_input: Some(serde_json::json!({"command": "cargo test"})),
+        tool_response: Some(serde_json::json!({"exit_code": 1})),
+        raw: serde_json::json!({}),
+    };
+    let evidence = Evidence {
+        id: Uuid::new_v4(),
+        session_id: session.to_string(),
+        source_event_id: event_id,
+        kind: EvidenceKind::ExitCode,
+        observed_at: now,
+        payload: serde_json::json!({"command": "cargo test", "exit_code": 1}),
+        provenance: "claude_code:PostToolUse:Bash#tool_response".to_string(),
+        source: Some(EvidenceSource::now(
+            "claude_bash_exit_code_sensor_v1",
+            TrustClass::AgentAdjacent,
+            Some(Provider::ClaudeCode),
+            CollectionMethod::HookCallback,
+            None,
+        )),
+        extension: None,
+        evidence_purged: false,
+    };
+    let mut setup = connect_raw(&daemon.home).await;
+    send_line(
+        &mut setup,
+        &IngestMessage::Capabilities(observable_caps(session)),
+    )
+    .await;
+    send_line(&mut setup, &IngestMessage::Event(event)).await;
+    send_line(&mut setup, &IngestMessage::Evidence(evidence)).await;
+    drop(setup);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !store
+            .evidence_for_session(session)
+            .await
+            .expect("read evidence")
+            .evidence
+            .is_empty()
+        {
+            return event_id;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "setup evidence never persisted"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Sends a one-shot "All tests passed" claim for `session` citing `event_id`
+/// and returns the verdict the daemon stored for it.
+async fn claim_verdict(
+    daemon: &DaemonHandle,
+    store: &Store,
+    session: &str,
+    event_id: Uuid,
+) -> String {
+    let claim = Claim {
+        id: Uuid::new_v4(),
+        session_id: session.to_string(),
+        source_event_id: event_id,
+        text: "All tests passed".to_string(),
+        subject: "test_result".to_string(),
+        claimed_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let mut conn = connect_raw(&daemon.home).await;
+    send_line(&mut conn, &IngestMessage::Claim(claim)).await;
+    drop(conn);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(finding) = store
+            .findings_for_session(session)
+            .await
+            .expect("read findings")
+            .pop()
+        {
+            return finding.verdict;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no finding within 5s; daemon log:\n{}",
+            daemon.log_contents()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// FORNX-514 FX02-T04: one idle, never-identified connection is handed off as
+/// "unknown" after the drain budget. It used to downgrade every session's
+/// `Contradicted`/`Verified` to `Review` for as long as it stayed open. It now
+/// stops counting after the unidentified-handoff TTL (5 s), so another
+/// session's contradicted verdict is no longer suppressed by it.
+#[tokio::test]
+async fn an_idle_unidentified_connection_does_not_downgrade_other_sessions() {
+    let daemon = start_daemon().await;
+    let store = open_store(&daemon).await;
+    let session = format!("fx02-t04-{}", short_id());
+    let event_id = seed_failing_evidence(&daemon, &store, &session).await;
+
+    // Connection A: connects and stays silent and open (the eager opencode
+    // bridge's behaviour). 1 s drain budget + 5 s TTL + margin.
+    let conn_a = connect_raw(&daemon.home).await;
+    tokio::time::sleep(Duration::from_millis(6600)).await;
+
+    assert_eq!(
+        claim_verdict(&daemon, &store, &session, event_id).await,
+        "contradicted",
+        "an idle unidentified connection must not suppress another session's \
+         contradicted verdict once its TTL has passed"
+    );
+    drop(conn_a);
+}
+
+/// An unidentified connection that later reveals its session downgrades only
+/// that session, immediately, and stops affecting every other one.
+#[tokio::test]
+async fn an_unidentified_handoff_that_reveals_its_session_downgrades_only_that_session() {
+    let daemon = start_daemon().await;
+    let store = open_store(&daemon).await;
+    let session_s = format!("fx538-s-{}", short_id());
+    let session_t = format!("fx538-t-{}", short_id());
+    let event_s = seed_failing_evidence(&daemon, &store, &session_s).await;
+    let event_t = seed_failing_evidence(&daemon, &store, &session_t).await;
+
+    // Connection A is idle through the drain budget (handed off unidentified),
+    // then reveals session S with its first line.
+    let mut conn_a = connect_raw(&daemon.home).await;
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    send_line(
+        &mut conn_a,
+        &IngestMessage::Capabilities(observable_caps(&session_s)),
+    )
+    .await;
+    // Give the daemon a moment to process that line and upgrade the guard.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert_eq!(
+        claim_verdict(&daemon, &store, &session_t, event_t).await,
+        "contradicted",
+        "session T must not be downgraded by a connection now known to be S's"
+    );
+    assert_eq!(
+        claim_verdict(&daemon, &store, &session_s, event_s).await,
+        "review",
+        "session S, whose connection is still open, stays downgraded (HORO-1712)"
+    );
+    drop(conn_a);
+}
