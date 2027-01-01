@@ -308,7 +308,8 @@ fn redact_run(run: &str, exempt_ids: bool) -> String {
     // In a credential context (`secret_key=<v>`, `Bearer <v>`) the whole run is judged first: a
     // slash-bearing secret must not escape through per-component judging.
     if !exempt_ids
-        && !(run.starts_with("//") || is_path_like(assigned_value(run)))
+        && (looks_like_slashed_base64(assigned_value(run.trim_start_matches('/')))
+            || !(run.starts_with("//") || is_path_like(assigned_value(run))))
         && looks_like_generic_high_entropy_secret(run, false)
     {
         return "[REDACTED]".to_string();
@@ -976,6 +977,19 @@ mod tests {
         ] {
             let out = redact_text(input);
             assert!(!out.contains("Gh4"), "{out}");
+        }
+    }
+
+    #[test]
+    fn base64_secret_after_credential_word_is_redacted_even_behind_slashes() {
+        let v = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        for input in [
+            format!("token //{v}"),
+            format!("{{\"api_key\":\"//{v}\"}}"),
+            format!("password=//{v}"),
+        ] {
+            let out = redact_text(&input);
+            assert!(!out.contains("K7MDENG"), "{out}");
         }
     }
 }
