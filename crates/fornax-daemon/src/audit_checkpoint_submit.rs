@@ -330,7 +330,7 @@ async fn submit_one_cycle_with_gate(
         state,
         trust,
         body,
-        Some((tail.seq, tail.entry_hash.as_str())),
+        Some((next_checkpoint_seq, tail.seq, tail.entry_hash.as_str())),
     )
     .await
     {
@@ -418,7 +418,7 @@ async fn verify_and_store(
     state: &AppState,
     trust: &fornax_types::policy::TrustedVerificationKeys,
     body: Vec<u8>,
-    expect_head: Option<(i64, &str)>,
+    expect: Option<(u64, i64, &str)>,
 ) -> bool {
     let verified = match verify_audit_checkpoint(&body, trust, Utc::now()) {
         Ok(v) => v,
@@ -428,7 +428,21 @@ async fn verify_and_store(
         }
     };
 
-    if let Some((seq, hash)) = expect_head {
+    // The store keeps sequences as i64; a larger one would wrap and sort below
+    // every stored receipt.
+    if i64::try_from(verified.checkpoint_seq()).is_err() {
+        tracing::warn!("audit checkpoint: response sequence is out of range; refusing to store it");
+        return false;
+    }
+
+    if let Some((want_checkpoint_seq, seq, hash)) = expect {
+        if verified.checkpoint_seq() != want_checkpoint_seq {
+            tracing::warn!(
+                "audit checkpoint submission: response is for a different checkpoint sequence \
+                 than the one submitted; refusing to store it"
+            );
+            return false;
+        }
         if verified.head().ledger_seq != seq || verified.head().entry_hash != hash {
             tracing::warn!(
                 "audit checkpoint submission: verified response's head does not match what this \
@@ -481,11 +495,26 @@ async fn verify_and_store(
                 }
                 return false;
             }
+            // A reconciled receipt's head may only move forward from the stored one.
+            if expect.is_none() {
+                let head = verified.head();
+                let regresses = head.ledger_seq < latest.head_ledger_seq
+                    || (head.ledger_seq == latest.head_ledger_seq
+                        && head.entry_hash != latest.head_entry_hash);
+                if regresses {
+                    tracing::error!(
+                        checkpoint_seq = seq,
+                        "audit checkpoint: the cloud's latest receipt regresses or contradicts \
+                         the stored head (equivocation); refusing to store it"
+                    );
+                    return false;
+                }
+            }
         }
         Ok(None) => {
             // No anchor yet. A reconciled receipt has no echo check, so it must
             // name a head this device's own ledger actually contains.
-            if expect_head.is_none() {
+            if expect.is_none() {
                 let head = verified.head();
                 let bound = match state.store.audit_events().await {
                     Ok(events) => events
@@ -961,6 +990,44 @@ mod tests {
             let now = latest_receipt(&state).await.unwrap();
             assert_eq!(now.checkpoint_seq, 5, "{why}: must not advance");
             assert_eq!(now.head_entry_hash, hash, "{why}: must not overwrite");
+        }
+    }
+
+    /// With a stored receipt, a higher sequence whose head moves BACKWARD (or
+    /// contradicts the stored head) is refused; an out-of-range sequence is
+    /// refused rather than wrapped by the store's i64 column.
+    #[tokio::test]
+    async fn a_higher_sequence_with_a_regressed_head_or_huge_seq_is_refused() {
+        let state = state_with_ledger().await;
+        let (seq, hash) = tail_of(&state).await;
+        let (addr, _s) = conflict_server(signed_envelope(5, seq, &hash, DEVICE)).await;
+        authorize(&state, &both(addr)).await;
+        run_cycle(&state, addr, true).await;
+        assert_eq!(latest_receipt(&state).await.unwrap().checkpoint_seq, 5);
+
+        let forged = format!("sha256:{}", "c".repeat(64));
+        for (envelope, why) in [
+            (
+                signed_envelope(6, seq, &forged, DEVICE),
+                "same head position, other hash",
+            ),
+            (
+                signed_envelope(6, seq - 1, &hash, DEVICE),
+                "head moves backward",
+            ),
+            (
+                signed_envelope(u64::MAX, seq, &hash, DEVICE),
+                "sequence beyond i64",
+            ),
+        ] {
+            let (addr2, _s2) = conflict_server(envelope).await;
+            authorize(&state, &both(addr2)).await;
+            run_cycle(&state, addr2, true).await;
+            assert_eq!(
+                latest_receipt(&state).await.unwrap().checkpoint_seq,
+                5,
+                "{why}: must not advance"
+            );
         }
     }
 
