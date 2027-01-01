@@ -45,7 +45,7 @@ fn looks_like_generic_high_entropy_secret(s: &str, exempt_ids: bool) -> bool {
     // A 40-hex git commit id and a UUID have letters and digits but are
     // identifiers the Verified/Contradicted claims depend on, not secrets --
     // unless they sit in a credential context (`exempt_ids == false`).
-    if exempt_ids && (is_hex_of_len(s, 40) || is_uuid(s)) {
+    if exempt_ids && (is_hex_of_len(s, 40) || is_hex_of_len(s, 64) || is_uuid(s)) {
         return false;
     }
     let has_digit = s.chars().any(|c| c.is_ascii_digit());
@@ -239,7 +239,7 @@ fn is_name_like(text: &str, exempt_ids: bool) -> bool {
     // At most two short pieces may mix letters and digits (`15T12` in a timestamp, `v0`): a grouped
     // product-style key (`AB12C-DE34F-GH56J-...`, `a1b2-c3d4-e5f6-...`) has many.
     let mut mixed_short = 0;
-    let name_like = text.split(['-', '_', '.']).all(|piece| {
+    let name_like = text.split(['-', '_', '.', '+']).all(|piece| {
         let mixed = piece.chars().any(|c| c.is_ascii_digit())
             && piece.chars().any(|c| c.is_ascii_alphabetic());
         if piece.len() <= 5 {
@@ -248,7 +248,7 @@ fn is_name_like(text: &str, exempt_ids: bool) -> bool {
             }
             return true;
         }
-        (exempt_ids && (is_hex_of_len(piece, 40) || is_uuid(piece)))
+        (exempt_ids && (is_hex_of_len(piece, 40) || is_hex_of_len(piece, 64) || is_uuid(piece)))
             || piece.chars().all(|c| c.is_ascii_digit())
             || piece.chars().all(|c| c.is_ascii_lowercase())
     });
@@ -289,10 +289,28 @@ fn is_secret_and_not_a_name(text: &str, exempt_ids: bool) -> bool {
 /// a time so ordinary URLs and paths with digits survive and a secret sitting in
 /// a component is still caught; any other run containing `/` is judged whole only
 /// when it is shaped like slashed base64, and per component otherwise.
+/// The value of a `NAME=value` run; the run itself when it has no identifier-shaped name side.
+fn assigned_value(run: &str) -> &str {
+    match run.split_once('=') {
+        Some((name, value))
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) =>
+        {
+            value
+        }
+        _ => run,
+    }
+}
+
 fn redact_run(run: &str, exempt_ids: bool) -> String {
     // In a credential context (`secret_key=<v>`, `Bearer <v>`) the whole run is judged first: a
     // slash-bearing secret must not escape through per-component judging.
-    if !exempt_ids && looks_like_generic_high_entropy_secret(run, false) {
+    if !exempt_ids
+        && (!run.contains('/') || looks_like_slashed_base64(assigned_value(run)))
+        && looks_like_generic_high_entropy_secret(run, false)
+    {
         return "[REDACTED]".to_string();
     }
     let per_component = run.starts_with("//")
@@ -439,8 +457,16 @@ pub fn redact_text(input: &str) -> String {
                     // components after such a word are handled in `redact_run`.
                     let in_token = token_names_credential(token);
                     let exempt_ids = !(previous_names_credential || in_token);
-                    previous_names_credential =
-                        in_token || (!token.contains('/') && names_a_credential(token));
+                    // A bare word (`git reset <sha>`, `cd auth <sha>`) is not a credential prefix;
+                    // a flag, a trailing `=`/`:` or an auth scheme word is.
+                    let introduces_value = token.starts_with('-')
+                        || token.ends_with(['=', ':'])
+                        || matches!(
+                            token.to_ascii_lowercase().as_str(),
+                            "bearer" | "basic" | "token"
+                        );
+                    previous_names_credential = in_token
+                        || (introduces_value && !token.contains('/') && names_a_credential(token));
                     redact_token(token, exempt_ids)
                 })
                 .collect::<Vec<_>>()
@@ -870,5 +896,26 @@ mod tests {
         );
         // but an id directly after a credential-named component is treated as a secret
         assert!(!redact_text(&format!("open /reset/{sha}")).contains(&sha[..12]));
+    }
+
+    #[test]
+    fn evidence_names_survive_credential_words_in_paths_and_versions() {
+        for keep in [
+            "docs/adr/0005-secret-handling.md",
+            "crates/fornax-auth/tests/login_v2.rs",
+            "1.2.3-rc.1+build.12345",
+            "http://[::1]/x@y",
+        ] {
+            assert_eq!(redact_text(keep), keep, "{keep}");
+        }
+        let sha = "4f0c2a9b7d1e3a5c6b8d0e2f4a6c8e0b1d3f5a7c";
+        assert_eq!(
+            redact_text(&format!("git reset {sha}")),
+            format!("git reset {sha}")
+        );
+        let d = "a".repeat(32) + &"1b2c3d4e".repeat(4);
+        assert_eq!(redact_text(&format!("sha256:{d}")), format!("sha256:{d}"));
+        // flagged value still strict
+        assert!(!redact_text(&format!("--token {sha}")).contains(&sha[..12]));
     }
 }
