@@ -646,8 +646,10 @@ enum Drain {
     /// The connection sent everything it had and closed within budget.
     Eof,
     /// Still open after [`DRAIN_IDLE`]/[`DRAIN_READ_BUDGET`] — a long-lived
-    /// connection, handed off to continue independently.
-    Handoff(IngestLines, Option<String>),
+    /// connection, handed off to continue independently. Carries the last
+    /// session a line revealed and every distinct session revealed during the
+    /// drain, in order (FORNX-553).
+    Handoff(IngestLines, Option<String>, Vec<String>),
 }
 
 /// Accepts connections as fast as the OS can hand them over — **never**
@@ -953,7 +955,9 @@ async fn handle_connection_in_turn(
     // the whole drain budget. Registering first closes it: the marker is
     // visible before the turn is released, full stop.
     let handoff_guard = match &outcome {
-        Ok(Drain::Handoff(_, session_hint)) => Some(HandoffGuard::register(&state, session_hint)),
+        Ok(Drain::Handoff(_, session_hint, drained)) => {
+            Some(HandoffGuard::register(&state, session_hint, drained))
+        }
         _ => None,
     };
     // Relinquish the turn *before* continuing independently (the `Handoff`
@@ -962,7 +966,7 @@ async fn handle_connection_in_turn(
     drop(guard);
     match outcome {
         Ok(Drain::Eof) => Ok(()),
-        Ok(Drain::Handoff(lines, session_hint)) => {
+        Ok(Drain::Handoff(lines, session_hint, _)) => {
             continue_connection(
                 lines,
                 session_hint,
@@ -1170,7 +1174,12 @@ impl HandoffGuard {
     /// Marks a handoff as in flight, using whatever `session_hint` is known
     /// at the moment the turn is about to be relinquished (may be `None` if
     /// the drain phase never processed a line that reveals it).
-    fn register(state: &AppState, session_hint: &Option<String>) -> Self {
+    ///
+    /// `drained` is every distinct session the drain phase revealed
+    /// (FORNX-553): a connection that spoke for several sessions before the
+    /// handoff must cover all of them, not only the last one. They are
+    /// registered together, under the one lock, before the turn is released.
+    fn register(state: &AppState, session_hint: &Option<String>, drained: &[String]) -> Self {
         let mut pending = lock_pending_handoff(&state.pending_handoff);
         let token = match session_hint {
             Some(sid) => {
@@ -1179,11 +1188,18 @@ impl HandoffGuard {
             }
             None => HandoffToken::Unknown(pending.register_unknown(std::time::Instant::now())),
         };
+        let mut extra_sessions = std::collections::HashSet::new();
+        for sid in drained {
+            let is_token_session = matches!(&token, HandoffToken::Session(t) if t == sid);
+            if !is_token_session && extra_sessions.insert(sid.clone()) {
+                *pending.sessions.entry(sid.clone()).or_insert(0) += 1;
+            }
+        }
         drop(pending);
         Self {
             pending: state.pending_handoff.clone(),
             token,
-            extra_sessions: std::collections::HashSet::new(),
+            extra_sessions,
         }
     }
 
@@ -1267,6 +1283,8 @@ fn evidence_may_be_incomplete_for(state: &AppState, session_id: &str) -> bool {
 async fn drain_in_order(stream: UnixStream, state: AppState) -> anyhow::Result<Drain> {
     let mut lines = BufReader::new(stream).lines();
     let mut session_hint: Option<String> = None;
+    // Every distinct session a drained line revealed, in order (FORNX-553).
+    let mut drained_sessions: Vec<String> = Vec::new();
     // A fixed wall-clock deadline for the *whole* drain, not an
     // idle-time accumulator: a bug found by independent adversarial review
     // of an earlier draft of this fix. Accumulating only the time spent in
@@ -1283,13 +1301,18 @@ async fn drain_in_order(stream: UnixStream, state: AppState) -> anyhow::Result<D
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Ok(Drain::Handoff(lines, session_hint));
+            return Ok(Drain::Handoff(lines, session_hint, drained_sessions));
         }
         let wait = DRAIN_IDLE.min(remaining);
         match timeout(wait, lines.next_line()).await {
             Ok(Ok(None)) => return Ok(Drain::Eof),
             Ok(Ok(Some(line))) => {
                 process_line(&state, &line, &mut session_hint).await;
+                if let Some(sid) = &session_hint {
+                    if !drained_sessions.contains(sid) {
+                        drained_sessions.push(sid.clone());
+                    }
+                }
                 // Processing time is real wall-clock time too: it already
                 // counts against `remaining` on the next loop iteration via
                 // `tokio::time::Instant::now()` above, with no separate
@@ -3977,6 +4000,26 @@ mod tests {
         }
         drop(guard);
         let p = lock_pending_handoff(&pending);
+        assert!(p.sessions.is_empty() && p.unknown.is_empty());
+    }
+
+    /// FORNX-553: a connection that revealed two sessions during the drain is
+    /// registered for both, not only the last; Drop clears both.
+    #[tokio::test]
+    async fn a_handoff_that_revealed_two_sessions_in_the_drain_covers_both() {
+        let state = test_state().await;
+        let drained = vec!["s1".to_string(), "s2".to_string()];
+        let guard = HandoffGuard::register(&state, &Some("s2".to_string()), &drained);
+        assert!(evidence_may_be_incomplete_for(&state, "s1"));
+        assert!(evidence_may_be_incomplete_for(&state, "s2"));
+        assert!(!evidence_may_be_incomplete_for(&state, "s3"));
+        {
+            let p = lock_pending_handoff(&state.pending_handoff);
+            assert_eq!(p.sessions.get("s1"), Some(&1));
+            assert_eq!(p.sessions.get("s2"), Some(&1), "the token's session once");
+        }
+        drop(guard);
+        let p = lock_pending_handoff(&state.pending_handoff);
         assert!(p.sessions.is_empty() && p.unknown.is_empty());
     }
 
