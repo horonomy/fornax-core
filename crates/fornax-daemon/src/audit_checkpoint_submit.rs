@@ -205,30 +205,20 @@ async fn submit_one_cycle_with_gate(
     credential: &str,
     legacy_cloud_sync_gate_open: bool,
 ) {
-    let classes: std::collections::BTreeSet<_> =
-        [fornax_types::EgressContentClass::EvidenceMetadata].into();
-    let permit = match state
-        .store
-        .decide_egress(
-            fornax_types::egress::Purpose::AuditCheckpoint,
-            url.as_str(),
-            &classes,
-            legacy_cloud_sync_gate_open,
-        )
-        .await
-    {
-        Ok(permit) => permit,
-        Err(denial) => {
-            tracing::info!(
-                reason = denial.code(),
-                "audit checkpoint submission skipped: denied by egress policy"
-            );
-            return;
-        }
-    };
-    if !permit.authorizes(fornax_types::egress::Purpose::AuditCheckpoint, url.as_str()) {
+    if !egress_permits(state, url, legacy_cloud_sync_gate_open).await {
         return;
     }
+
+    // FORNX-546: a response can only be verified against a trust store, and a
+    // cloud that accepted a checkpoint the device then cannot store leaves the
+    // device one sequence behind forever. Decide this BEFORE the POST so an
+    // unverifiable response is never requested in the first place.
+    let Some(trust) = state.trust.as_ref() else {
+        note_failure(
+            "no trust store configured; checkpoint submission needs one to verify the response",
+        );
+        return;
+    };
 
     let events = match state.store.audit_events().await {
         Ok(e) => e,
@@ -308,95 +298,244 @@ async fn submit_one_cycle_with_gate(
         }
     };
 
-    if !response.status().is_success() {
-        tracing::warn!(
-            status = response.status().as_u16(),
-            "audit checkpoint submission: non-2xx response"
-        );
+    let status = response.status();
+    if status == reqwest::StatusCode::CONFLICT {
+        // FORNX-546: the cloud enforces `last + 1`. A 409 means this device's
+        // idea of the last sequence is behind the cloud's (an earlier response
+        // was accepted but never stored). Adopt the cloud's latest receipt so
+        // the next cycle continues from it.
+        note_failure("cloud rejected the checkpoint sequence (409); reconciling with its latest");
+        reconcile_with_cloud_latest(
+            state,
+            http,
+            url,
+            credential,
+            trust,
+            legacy_cloud_sync_gate_open,
+        )
+        .await;
+        return;
+    }
+    if !status.is_success() {
+        note_failure(&format!("non-2xx response ({})", status.as_u16()));
         return;
     }
 
-    let mut response = response;
+    let Some(body) = read_limited_body(response).await else {
+        note_failure("response could not be read within the size limit");
+        return;
+    };
+
+    if verify_and_store(
+        state,
+        trust,
+        body,
+        Some((tail.seq, tail.entry_hash.as_str())),
+    )
+    .await
+    {
+        note_success();
+    } else {
+        note_failure("response was not stored");
+    }
+}
+
+/// Consecutive cycles that ended without a stored receipt. After this many the
+/// log line is `error!` so a stalled device is visible, not a run of warnings.
+const STALLED_AFTER_FAILURES: u32 = 3;
+static CONSECUTIVE_FAILURES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn note_failure(reason: &str) {
+    let n = CONSECUTIVE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n >= STALLED_AFTER_FAILURES {
+        tracing::error!(
+            consecutive_failures = n,
+            "audit checkpoint submission is stalled: {reason}"
+        );
+    } else {
+        tracing::warn!(
+            consecutive_failures = n,
+            "audit checkpoint submission: {reason}"
+        );
+    }
+}
+
+fn note_success() {
+    CONSECUTIVE_FAILURES.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// FORNX-464: every send re-asks the persisted egress policy.
+async fn egress_permits(state: &AppState, url: &reqwest::Url, legacy_gate_open: bool) -> bool {
+    let classes: std::collections::BTreeSet<_> =
+        [fornax_types::EgressContentClass::EvidenceMetadata].into();
+    match state
+        .store
+        .decide_egress(
+            fornax_types::egress::Purpose::AuditCheckpoint,
+            url.as_str(),
+            &classes,
+            legacy_gate_open,
+        )
+        .await
+    {
+        Ok(permit) => {
+            permit.authorizes(fornax_types::egress::Purpose::AuditCheckpoint, url.as_str())
+        }
+        Err(denial) => {
+            tracing::info!(
+                reason = denial.code(),
+                "audit checkpoint request skipped: denied by egress policy"
+            );
+            false
+        }
+    }
+}
+
+async fn read_limited_body(mut response: reqwest::Response) -> Option<Vec<u8>> {
     let mut body: Vec<u8> = Vec::new();
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
                 body.extend_from_slice(&chunk);
                 if body.len() > MAX_RESPONSE_BYTES {
-                    tracing::warn!("audit checkpoint submission: response exceeded size limit");
-                    return;
+                    return None;
                 }
             }
-            Ok(None) => break,
+            Ok(None) => return Some(body),
             Err(e) => {
-                tracing::warn!(error = %classify_transport_error(&e), "audit checkpoint submission: failed reading response body");
-                return;
+                tracing::warn!(error = %classify_transport_error(&e), "audit checkpoint: failed reading response body");
+                return None;
             }
         }
     }
+}
 
-    let Some(trust) = state.trust.as_ref() else {
-        tracing::warn!(
-            "audit checkpoint submission: no trust store configured; cannot verify response"
-        );
-        return;
-    };
-
+/// Verifies a countersigned checkpoint envelope and stores it as a receipt.
+/// `expect_head` is `Some` for a response to this device's own submission (the
+/// echo must match, §8.2) and `None` for the cloud's latest during
+/// reconciliation, whose head is whatever the cloud last accepted.
+async fn verify_and_store(
+    state: &AppState,
+    trust: &fornax_types::policy::TrustedVerificationKeys,
+    body: Vec<u8>,
+    expect_head: Option<(i64, &str)>,
+) -> bool {
     let verified = match verify_audit_checkpoint(&body, trust, Utc::now()) {
         Ok(v) => v,
         Err(e) => {
-            tracing::warn!(error = %e, "audit checkpoint submission: response failed verification");
-            return;
+            tracing::warn!(error = %e, "audit checkpoint: response failed verification");
+            return false;
         }
     };
 
-    // §8.2: the response must echo what this device submitted.
-    if verified.head().ledger_seq != tail.seq || verified.head().entry_hash != tail.entry_hash {
-        tracing::warn!(
-            "audit checkpoint submission: verified response's head does not match what this \
-             device submitted; refusing to store it"
-        );
-        return;
+    if let Some((seq, hash)) = expect_head {
+        if verified.head().ledger_seq != seq || verified.head().entry_hash != hash {
+            tracing::warn!(
+                "audit checkpoint submission: verified response's head does not match what this \
+                 device submitted; refusing to store it"
+            );
+            return false;
+        }
     }
 
     // §3.2: "A device must check [device_id] equals its own." This device
-    // has no independent config source for its own device_id (see this
-    // module's flagged implementation gap), so the check is against the
-    // FIRST receipt this device ever stored -- that bootstrap anchor's
-    // `device_id` is what every later response must continue to match.
-    // The very first receipt has nothing to check against and is accepted
-    // unconditionally; every subsequent mismatch is refused and not stored.
+    // has no independent config source for its own device_id, so the check is
+    // against the FIRST receipt this device ever stored.
     match state.store.first_audit_checkpoint_receipt().await {
         Ok(Some(anchor)) if anchor.device_id != verified.device_id() => {
             tracing::warn!(
-                "audit checkpoint submission: verified response's device_id does not match \
-                 this device's own bootstrap anchor; refusing to store it"
+                "audit checkpoint: verified response's device_id does not match this device's \
+                 own bootstrap anchor; refusing to store it"
             );
-            return;
+            return false;
         }
         Ok(_) => {}
         Err(e) => {
-            tracing::warn!(error = %e, "audit checkpoint submission: failed to read bootstrap anchor receipt");
-            return;
+            tracing::warn!(error = %e, "audit checkpoint: failed to read bootstrap anchor receipt");
+            return false;
         }
     }
 
-    let envelope_json = match String::from_utf8(body) {
-        Ok(s) => s,
-        Err(_) => {
-            tracing::warn!(
-                "audit checkpoint submission: verified response body was not valid UTF-8"
-            );
-            return;
-        }
+    let Ok(envelope_json) = String::from_utf8(body) else {
+        tracing::warn!("audit checkpoint: verified response body was not valid UTF-8");
+        return false;
     };
 
-    if let Err(e) = state
+    match state
         .store
         .store_audit_checkpoint_receipt(&verified, &envelope_json)
         .await
     {
-        tracing::warn!(error = %e, "audit checkpoint submission: failed to persist verified receipt");
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "audit checkpoint: failed to persist verified receipt");
+            false
+        }
+    }
+}
+
+/// `<submit url>/latest`, the cloud's current checkpoint for this device.
+fn latest_url(url: &reqwest::Url) -> Option<reqwest::Url> {
+    let mut latest = url.clone();
+    latest
+        .path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .push("latest");
+    Some(latest)
+}
+
+/// FORNX-546: fetches the cloud's latest receipt for this device, verifies it
+/// and stores it, so `latest_audit_checkpoint_receipt + 1` matches what the
+/// cloud expects. The GET is its own egress decision: a permit is
+/// destination-exact, so `/latest` must be authorized like the submit URL.
+async fn reconcile_with_cloud_latest(
+    state: &AppState,
+    http: &reqwest::Client,
+    url: &reqwest::Url,
+    credential: &str,
+    trust: &fornax_types::policy::TrustedVerificationKeys,
+    legacy_gate_open: bool,
+) {
+    let Some(latest) = latest_url(url) else {
+        return;
+    };
+    if !egress_permits(state, &latest, legacy_gate_open).await {
+        note_failure("reconciliation needs egress authorization for the /latest destination");
+        return;
+    }
+    let response = match http
+        .get(latest)
+        .bearer_auth(credential)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            note_failure(&format!(
+                "latest checkpoint request returned {}",
+                r.status().as_u16()
+            ));
+            return;
+        }
+        Err(e) => {
+            note_failure(&format!(
+                "latest checkpoint request failed: {}",
+                classify_transport_error(&e)
+            ));
+            return;
+        }
+    };
+    let Some(body) = read_limited_body(response).await else {
+        note_failure("latest checkpoint response could not be read");
+        return;
+    };
+    if verify_and_store(state, trust, body, None).await {
+        tracing::info!("audit checkpoint: adopted the cloud's latest receipt; resuming from it");
+    } else {
+        note_failure("latest checkpoint response was not stored");
     }
 }
 
@@ -502,7 +641,8 @@ mod tests {
     use crate::tests::counting_listener;
 
     async fn state_with_ledger() -> AppState {
-        let state = crate::tests::test_state().await;
+        let mut state = crate::tests::test_state().await;
+        state.trust = std::sync::Arc::new(Some(test_trust().1));
         // A non-empty audit ledger, so a permitted cycle would reach the network.
         state
             .store
@@ -520,6 +660,233 @@ mod tests {
 
     fn connections(c: &std::sync::atomic::AtomicUsize) -> usize {
         c.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+    use ed25519_dalek::{Signer, SigningKey};
+    use fornax_types::policy::{
+        BundleSignature, KeyId, SignatureAlgorithm, TrustedKey, TrustedVerificationKeys,
+    };
+    use std::sync::{Arc, Mutex};
+
+    const DEVICE: &str = "d41d8cd9-8f00-4204-a980-0998ecf8427e";
+
+    fn test_trust() -> (SigningKey, TrustedVerificationKeys) {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let trust = TrustedVerificationKeys {
+            schema_version: 1,
+            keys: vec![TrustedKey {
+                key_id: KeyId("k1".to_string()),
+                algorithm: SignatureAlgorithm::Ed25519,
+                public_key_b64: B64.encode(key.verifying_key().to_bytes()),
+                not_before: None,
+                not_after: None,
+                comment: None,
+            }],
+        };
+        (key, trust)
+    }
+
+    /// A countersigned envelope for `seq` attesting an arbitrary head.
+    fn signed_envelope(seq: u64, head_seq: i64) -> Vec<u8> {
+        let (key, _) = test_trust();
+        let payload = fornax_types::AuditCheckpointPayload {
+            checkpoint_schema_version: fornax_types::AUDIT_CHECKPOINT_SCHEMA_VERSION,
+            issuer: "fornax-cloud:org-1".to_string(),
+            device_id: DEVICE.to_string(),
+            checkpoint_seq: seq,
+            issued_at: "2026-09-03T00:00:05Z".to_string(),
+            observed_at: "2026-09-03T00:00:00Z".to_string(),
+            head: LedgerHead {
+                ledger_seq: head_seq,
+                entry_hash: format!("sha256:{}", "a".repeat(64)),
+            },
+            device_reported_chain_status: DeviceReportedChainStatus {
+                status: "valid".to_string(),
+                first_bad_ledger_seq: None,
+                divergence_kind: None,
+            },
+            prev_checkpoint: None,
+        };
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let mut message = fornax_types::AUDIT_CHECKPOINT_SIGNING_DOMAIN.to_vec();
+        message.extend_from_slice(&payload_bytes);
+        let envelope = fornax_types::SignedAuditCheckpoint {
+            checkpoint_schema_version: fornax_types::AUDIT_CHECKPOINT_SCHEMA_VERSION,
+            payload_b64: B64.encode(&payload_bytes),
+            signatures: vec![BundleSignature {
+                key_id: KeyId("k1".to_string()),
+                algorithm: SignatureAlgorithm::Ed25519,
+                signature_b64: B64.encode(key.sign(&message).to_bytes()),
+            }],
+        };
+        serde_json::to_vec(&envelope).unwrap()
+    }
+
+    /// POST /checkpoints -> 409; GET /checkpoints/latest -> `latest` (200).
+    /// Records "METHOD path" for every request.
+    async fn conflict_server(latest: Vec<u8>) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (log, latest) = (log.clone(), latest.clone());
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let mut first = head.lines().next().unwrap_or("").split(' ');
+                    let (method, path) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
+                    log.lock().unwrap().push(format!("{method} {path}"));
+                    let reply = if method == "GET" && path == "/checkpoints/latest" {
+                        let mut r = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            latest.len()
+                        )
+                        .into_bytes();
+                        r.extend_from_slice(&latest);
+                        r
+                    } else {
+                        b"HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            .to_vec()
+                    };
+                    let _ = socket.write_all(&reply).await;
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    async fn authorize(state: &AppState, dests: &[String]) {
+        use fornax_types::egress::{Profile, Purpose};
+        let classes: std::collections::BTreeSet<_> =
+            [fornax_types::EgressContentClass::EvidenceMetadata].into();
+        state
+            .store
+            .set_egress_profile(Profile::Personal, "test", false)
+            .await
+            .unwrap();
+        for dest in dests {
+            state
+                .store
+                .add_egress_allowlist(Purpose::AuditCheckpoint, dest, "test")
+                .await
+                .unwrap();
+            state
+                .store
+                .grant_egress_consent(Purpose::AuditCheckpoint, dest, &classes, 30, None, "test")
+                .await
+                .unwrap();
+        }
+    }
+
+    /// FORNX-546: without a trust store the response can never be verified, so
+    /// the request must not be sent at all (it used to be sent first, leaving
+    /// the cloud one sequence ahead of the device forever).
+    #[tokio::test]
+    async fn no_trust_store_sends_nothing() {
+        let (addr, accepted) = counting_listener().await;
+        let mut state = state_with_ledger().await;
+        state.trust = Arc::new(None);
+        authorize(&state, &[format!("http://{addr}/checkpoints")]).await;
+        run_cycle(&state, addr, true).await;
+        assert_eq!(connections(&accepted), 0);
+    }
+
+    /// FORNX-546: a 409 (cloud is ahead of this device's last stored receipt)
+    /// adopts the cloud's latest signed receipt, so the next sequence is
+    /// `latest + 1`. The `/latest` GET is authorized like the submit URL.
+    #[tokio::test]
+    async fn a_409_adopts_the_clouds_latest_receipt() {
+        let (addr, seen) = conflict_server(signed_envelope(5, 5)).await;
+        let state = state_with_ledger().await;
+        authorize(
+            &state,
+            &[
+                format!("http://{addr}/checkpoints"),
+                format!("http://{addr}/checkpoints/latest"),
+            ],
+        )
+        .await;
+        assert!(state
+            .store
+            .latest_audit_checkpoint_receipt()
+            .await
+            .unwrap()
+            .is_none());
+
+        run_cycle(&state, addr, true).await;
+
+        let latest = state
+            .store
+            .latest_audit_checkpoint_receipt()
+            .await
+            .unwrap()
+            .expect("the cloud's latest receipt is stored");
+        assert_eq!(latest.checkpoint_seq, 5, "next submission will be seq 6");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec!["POST /checkpoints", "GET /checkpoints/latest"],
+            "POST first, then exactly one reconcile GET"
+        );
+    }
+
+    /// Reconciliation is its own egress decision: with only the submit URL
+    /// authorized, the `/latest` GET is never sent and nothing is stored.
+    #[tokio::test]
+    async fn reconciliation_needs_its_own_egress_authorization() {
+        let (addr, seen) = conflict_server(signed_envelope(5, 5)).await;
+        let state = state_with_ledger().await;
+        authorize(&state, &[format!("http://{addr}/checkpoints")]).await;
+        run_cycle(&state, addr, true).await;
+        assert_eq!(seen.lock().unwrap().clone(), vec!["POST /checkpoints"]);
+        assert!(state
+            .store
+            .latest_audit_checkpoint_receipt()
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// A reconciled receipt from the wrong key is refused, not stored.
+    #[tokio::test]
+    async fn a_latest_receipt_that_fails_verification_is_not_stored() {
+        let mut bad = signed_envelope(5, 5);
+        let i = bad.len() / 2;
+        bad[i] ^= 0x01;
+        let (addr, _seen) = conflict_server(bad).await;
+        let state = state_with_ledger().await;
+        authorize(
+            &state,
+            &[
+                format!("http://{addr}/checkpoints"),
+                format!("http://{addr}/checkpoints/latest"),
+            ],
+        )
+        .await;
+        run_cycle(&state, addr, true).await;
+        assert!(state
+            .store
+            .latest_audit_checkpoint_receipt()
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn latest_url_appends_a_segment_and_tolerates_a_trailing_slash() {
+        let a =
+            reqwest::Url::parse("https://cloud.example/v1/devices/me/audit-checkpoints").unwrap();
+        let b =
+            reqwest::Url::parse("https://cloud.example/v1/devices/me/audit-checkpoints/").unwrap();
+        let want = "https://cloud.example/v1/devices/me/audit-checkpoints/latest";
+        assert_eq!(latest_url(&a).unwrap().as_str(), want);
+        assert_eq!(latest_url(&b).unwrap().as_str(), want);
     }
 
     /// FORNX-464: denial is proven by ZERO accepted connections, not log text.
