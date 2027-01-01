@@ -84,6 +84,111 @@ async fn seed_benign_session(home: &std::path::Path, session_id: &str) -> Uuid {
     claim.id
 }
 
+/// FORNX-539: the shape real data has today. The verifier recorded a `Verified`
+/// finding for the claim, but nothing wrote graph rows (no `evidence_links`),
+/// so the persisted graph is empty and only `project_graph` over the finding
+/// can reach `Verified`.
+async fn seed_finding_only_session(home: &std::path::Path, session_id: &str) {
+    let store = fornax_store::Store::open(&home.join("fornax.db"))
+        .await
+        .unwrap();
+    let event = fornax_types::AgentEvent {
+        id: Uuid::new_v4(),
+        session_id: session_id.to_string(),
+        provider: fornax_types::Provider::ClaudeCode,
+        kind: fornax_types::EventKind::PostToolUse,
+        observed_at: "2026-01-01T00:00:00Z".into(),
+        tool_name: Some("Bash".into()),
+        tool_input: None,
+        tool_response: None,
+        raw: serde_json::json!({}),
+    };
+    store.insert_event(&event).await.unwrap();
+    let claim = fornax_types::Claim {
+        id: Uuid::new_v4(),
+        session_id: session_id.to_string(),
+        source_event_id: event.id,
+        text: "the command exited successfully".into(),
+        subject: "command_succeeded".into(),
+        claimed_at: "2026-01-01T00:00:00Z".into(),
+    };
+    store.insert_claim(&claim).await.unwrap();
+    let evidence = fornax_types::Evidence {
+        id: Uuid::new_v4(),
+        session_id: session_id.to_string(),
+        source_event_id: event.id,
+        kind: fornax_types::EvidenceKind::ExitCode,
+        observed_at: "2026-01-01T00:00:00Z".into(),
+        payload: serde_json::json!({"code": 0}),
+        provenance: "test".into(),
+        source: None,
+        extension: None,
+        evidence_purged: false,
+    };
+    store
+        .insert_evidence_with_origin(
+            &evidence,
+            fornax_types::provenance_guard::EvidenceOrigin::DaemonAcquisition,
+        )
+        .await
+        .unwrap();
+    store
+        .insert_finding(&fornax_types::Finding {
+            id: Uuid::new_v4(),
+            claim_id: claim.id,
+            verdict: fornax_types::Verdict::Verified,
+            evidence_ids: vec![evidence.id],
+            verifier_name: "test_verifier".into(),
+            rationale: "exit code 0".into(),
+            computed_at: "2026-01-01T00:00:00Z".into(),
+        })
+        .await
+        .unwrap();
+}
+
+/// FORNX-539: `corpus mine` must fuse over the same graph the daemon does, so a
+/// verified claim whose graph rows were never written still mines as a
+/// `BenignControl` (and `corpus export` then has a control).
+#[tokio::test]
+async fn mine_uses_the_projected_graph_when_only_a_finding_exists() {
+    let home = temp_home("mine-projected");
+    seed_finding_only_session(&home, "s1").await;
+
+    let mine_output = Command::new(fornax_bin())
+        .env("FORNAX_HOME", &home)
+        .env("FORNAX_CORPUS_MINING_ENABLED", "1")
+        .args(["corpus", "mine", "--session", "s1"])
+        .output()
+        .unwrap();
+    let mine_text = String::from_utf8_lossy(&mine_output.stdout);
+    assert!(
+        mine_text.contains("1 candidate(s) mined"),
+        "a finding-only verified claim must mine as a candidate: {mine_text}"
+    );
+
+    let out_path = home.join("corpus-manifest.json");
+    let export_output = Command::new(fornax_bin())
+        .env("FORNAX_HOME", &home)
+        .env("FORNAX_CORPUS_MINING_ENABLED", "1")
+        .args([
+            "corpus",
+            "export",
+            "--out",
+            out_path.to_str().unwrap(),
+            "--corpus-version",
+            "test-v1",
+        ])
+        .output()
+        .unwrap();
+    let export_text = String::from_utf8_lossy(&export_output.stdout);
+    assert!(
+        export_text.contains("1 candidate(s) (1 control(s))"),
+        "the mined candidate must be a benign control: {export_text}"
+    );
+
+    std::fs::remove_dir_all(&home).ok();
+}
+
 #[tokio::test]
 async fn mine_refuses_with_a_clear_message_when_the_gate_is_closed() {
     let home = temp_home("gate-closed");
