@@ -35,9 +35,12 @@ async fn main() {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
 
     // Best-effort: a daemon that isn't running (or that goes away mid-session)
-    // must never block/fail the agent's own turn. Reconnect lazily on demand
-    // rather than holding the process open on a failed initial connect.
-    let mut stream: Option<UnixStream> = UnixStream::connect(sock_path()).await.ok();
+    // must never block/fail the agent's own turn. Connect lazily, only once
+    // there is something to send (FORNX-538): an eager connect that then sits
+    // idle is handed off by the daemon as an unidentified connection and
+    // counts as "evidence may be incomplete" until its TTL, for every session
+    // on the host, for the whole life of this process.
+    let mut stream: Option<UnixStream> = None;
 
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
