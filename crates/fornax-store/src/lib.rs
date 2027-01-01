@@ -1436,6 +1436,26 @@ pub struct FindingRow {
     pub turn_id: Option<String>,
 }
 
+impl FindingRow {
+    /// The canonical `Finding` this row was stored from, for consumers that
+    /// re-derive a graph from findings (`fornax_verify::fusion::project_graph`).
+    /// `verdict` is stored as a bare snake_case tag and `evidence_ids` as a
+    /// JSON array string, the same shapes this crate's own writers produce.
+    pub fn to_finding(
+        &self,
+    ) -> std::result::Result<fornax_types::Finding, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(fornax_types::Finding {
+            id: self.id.parse()?,
+            claim_id: self.claim_id.parse()?,
+            verdict: serde_json::from_value(serde_json::Value::String(self.verdict.clone()))?,
+            evidence_ids: serde_json::from_str(&self.evidence_ids)?,
+            verifier_name: self.verifier_name.clone(),
+            rationale: self.rationale.clone(),
+            computed_at: self.computed_at.clone(),
+        })
+    }
+}
+
 /// Persist the provider-native agent/turn attribution for `e`, if its payload
 /// carried any (FORNX-466). No row is written for an event that carried none:
 /// absence means unattributed, never "root agent". Providers without a

@@ -293,6 +293,95 @@ async fn issuing_and_verifying_a_receipt_with_ttl_accepts() {
     std::fs::remove_dir_all(&home).ok();
 }
 
+/// FORNX-539: production-shaped data has a `Verified` finding but no graph rows.
+/// `receipt issue` must fuse over the daemon's projected graph, not an empty one
+/// (which fuses to `unverified`).
+#[tokio::test]
+async fn issuing_a_receipt_projects_the_graph_from_findings_when_none_is_persisted() {
+    let home = temp_home("projected");
+    let store = fornax_store::Store::open(&home.join("fornax.db"))
+        .await
+        .unwrap();
+    let event = fornax_types::AgentEvent {
+        id: Uuid::new_v4(),
+        session_id: "s1".into(),
+        provider: fornax_types::Provider::ClaudeCode,
+        kind: fornax_types::EventKind::PostToolUse,
+        observed_at: "2026-01-01T00:00:00Z".into(),
+        tool_name: Some("Bash".into()),
+        tool_input: None,
+        tool_response: None,
+        raw: serde_json::json!({}),
+    };
+    store.insert_event(&event).await.unwrap();
+    let claim = fornax_types::Claim {
+        id: Uuid::new_v4(),
+        session_id: "s1".into(),
+        source_event_id: event.id,
+        text: "the command exited successfully".into(),
+        subject: "command_succeeded".into(),
+        claimed_at: "2026-01-01T00:00:00Z".into(),
+    };
+    store.insert_claim(&claim).await.unwrap();
+    let evidence = fornax_types::Evidence {
+        id: Uuid::new_v4(),
+        session_id: "s1".into(),
+        source_event_id: event.id,
+        kind: fornax_types::EvidenceKind::ExitCode,
+        observed_at: "2026-01-01T00:00:00Z".into(),
+        payload: serde_json::json!({"code": 0}),
+        provenance: "test".into(),
+        source: None,
+        extension: None,
+        evidence_purged: false,
+    };
+    store
+        .insert_evidence_with_origin(
+            &evidence,
+            fornax_types::provenance_guard::EvidenceOrigin::DaemonAcquisition,
+        )
+        .await
+        .unwrap();
+    store
+        .insert_finding(&fornax_types::Finding {
+            id: Uuid::new_v4(),
+            claim_id: claim.id,
+            verdict: fornax_types::Verdict::Verified,
+            evidence_ids: vec![evidence.id],
+            verifier_name: "test_verifier".into(),
+            rationale: "exit code 0".into(),
+            computed_at: "2026-01-01T00:00:00Z".into(),
+        })
+        .await
+        .unwrap();
+    drop(store);
+
+    let out = home.join("receipt.json");
+    let (ok, stdout, stderr) = run(
+        &home,
+        &[
+            "receipt",
+            "issue",
+            "--session",
+            "s1",
+            "--claim",
+            &claim.id.to_string(),
+            "--ttl-seconds",
+            "86400",
+            "--out",
+            out.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "issue failed: stdout={stdout} stderr={stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(
+        json["body"]["finding"]["verdict"], "verified",
+        "a finding-only claim must not fuse to unverified over an empty graph"
+    );
+
+    std::fs::remove_dir_all(&home).ok();
+}
+
 #[tokio::test]
 async fn issuing_a_receipt_with_no_ttl_holds_on_verify_under_the_default_policy() {
     let home = temp_home("no-ttl-hold");

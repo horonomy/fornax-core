@@ -72,13 +72,15 @@ async fn mine_session(store: &fornax_store::Store, session_id: &str) -> anyhow::
         );
     }
     let full_pool = admitted_read.admitted;
-    let all_findings = store.findings_for_session(session_id).await?;
+    let finding_rows = store.findings_for_session(session_id).await?;
 
     let mut mined = 0usize;
     for claim in &claims {
-        let graph = store
-            .evidence_graph_for_claim(&claim.id.to_string(), session_id)
-            .await?;
+        // FORNX-539: same graph the daemon fuses over (persisted, else a
+        // projection of this claim's findings).
+        let graph =
+            crate::graph_resolution::resolved_graph(store, claim, session_id, &finding_rows)
+                .await?;
 
         let fused = BaselineFusionPolicy.fuse(
             &FusionInput {
@@ -89,7 +91,7 @@ async fn mine_session(store: &fornax_store::Store, session_id: &str) -> anyhow::
             &claim.claimed_at,
         );
 
-        let prior_verdicts: Vec<Verdict> = all_findings
+        let prior_verdicts: Vec<Verdict> = finding_rows
             .iter()
             .filter(|f| f.claim_id == claim.id.to_string())
             .map(|f| serde_json::from_value(serde_json::Value::String(f.verdict.clone())))

@@ -17,11 +17,11 @@ use fornax_types::provenance_guard::EvidenceOrigin;
 use fornax_types::redact::{redact_json, redact_text};
 use fornax_types::{
     compute_posture, home_identity, verify_bundle, verify_revocation_list, ActivationOutcome,
-    ActivationRejection, BoundRevision, CacheSlotKind, Finding, IngestMessage, PolicyCacheState,
+    ActivationRejection, BoundRevision, CacheSlotKind, IngestMessage, PolicyCacheState,
     PolicyContent, PolicyDiagnostic, RuntimeCapabilities, SensorDisableConfig,
     TrustedVerificationKeys,
 };
-use fornax_verify::fusion::{project_graph, BaselineFusionPolicy, FusionInput, FusionPolicy};
+use fornax_verify::fusion::{graph_or_projection, BaselineFusionPolicy, FusionInput, FusionPolicy};
 use fornax_verify::{
     CommandExecutedVerifier, CommandSuccessVerifier, FileModifiedVerifier, GitOperationVerifier,
     TestResultVerifier, Verifier,
@@ -2217,23 +2217,6 @@ struct FusionQuery {
     session: String,
 }
 
-/// Converts one `Store::findings_for_session` row into a real `Finding`, for
-/// `fusion::project_graph`'s fallback path (see `api_fusion`). Store rows
-/// serialize `verdict` as a bare snake_case tag and `evidence_ids` as a JSON
-/// array string — the same shapes `Store`'s own (private) `tag`/`from_tag`
-/// helpers produce, decoded here since neither is exported.
-fn finding_row_to_finding(row: &fornax_store::FindingRow) -> anyhow::Result<Finding> {
-    Ok(Finding {
-        id: row.id.parse()?,
-        claim_id: row.claim_id.parse()?,
-        verdict: serde_json::from_value(serde_json::Value::String(row.verdict.clone()))?,
-        evidence_ids: serde_json::from_str(&row.evidence_ids)?,
-        verifier_name: row.verifier_name.clone(),
-        rationale: row.rationale.clone(),
-        computed_at: row.computed_at.clone(),
-    })
-}
-
 /// Runs the fixed verifier registry against `claim`/`evidence`/`caps` and
 /// persists every resulting `Finding` -- extracted (FORNX-346) from the
 /// `IngestMessage::Claim` handler so `/api/acquire-evidence` can re-run the
@@ -2605,30 +2588,27 @@ async fn compute_fusion(state: &AppState, claim_id: &str, session: &str) -> Fusi
         }
     };
 
-    let (graph, graph_source) = if real_graph.links.is_empty() && real_graph.missing.is_empty() {
-        let finding_rows = match state.store.findings_for_session(session).await {
-            Ok(rows) => rows,
+    let finding_rows = match state.store.findings_for_session(session).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            return FusionOutcome::Error {
+                message: e.to_string(),
+            }
+        }
+    };
+    let mut findings = Vec::new();
+    for row in finding_rows.iter().filter(|r| r.claim_id == claim_id) {
+        match row.to_finding() {
+            Ok(f) => findings.push(f),
             Err(e) => {
                 return FusionOutcome::Error {
-                    message: e.to_string(),
-                }
-            }
-        };
-        let mut findings = Vec::new();
-        for row in finding_rows.iter().filter(|r| r.claim_id == claim_id) {
-            match finding_row_to_finding(row) {
-                Ok(f) => findings.push(f),
-                Err(e) => {
-                    return FusionOutcome::Error {
-                        message: format!("failed to decode finding {}: {e}", row.id),
-                    }
+                    message: format!("failed to decode finding {}: {e}", row.id),
                 }
             }
         }
-        (project_graph(&claim, &findings), "projected")
-    } else {
-        (real_graph, "graph")
-    };
+    }
+    let (graph, graph_source) = graph_or_projection(real_graph, &claim, &findings);
+    let graph_source = graph_source.as_str();
 
     // FORNX-441: the one canonical, origin-aware admission read -- every
     // consumer downstream of `compute_fusion` (fusion, decision, judge,
@@ -3870,6 +3850,7 @@ fn html_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fornax_types::Finding;
 
     /// FORNX-538: an unidentified handoff downgrades every session only
     /// until its idle TTL, so one idle connection cannot suppress verdicts
