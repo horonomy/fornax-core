@@ -1479,3 +1479,50 @@ async fn an_unidentified_handoff_that_reveals_its_session_downgrades_only_that_s
     );
     drop(conn_a);
 }
+
+/// FORNX-553: a connection that revealed two sessions inside the drain budget
+/// and then went idle is handed off covering BOTH, not only the last one. An
+/// unrelated session stays unaffected.
+#[tokio::test]
+async fn a_handoff_that_revealed_two_sessions_in_the_drain_downgrades_both() {
+    let daemon = start_daemon().await;
+    let store = open_store(&daemon).await;
+    let session_a = format!("fx553-a-{}", short_id());
+    let session_b = format!("fx553-b-{}", short_id());
+    let session_t = format!("fx553-t-{}", short_id());
+    let event_a = seed_failing_evidence(&daemon, &store, &session_a).await;
+    let event_b = seed_failing_evidence(&daemon, &store, &session_b).await;
+    let event_t = seed_failing_evidence(&daemon, &store, &session_t).await;
+
+    // Connection C speaks for A and then B inside the drain budget, then idles
+    // past it (handed off with B as its last session).
+    let mut conn_c = connect_raw(&daemon.home).await;
+    send_line(
+        &mut conn_c,
+        &IngestMessage::Capabilities(observable_caps(&session_a)),
+    )
+    .await;
+    send_line(
+        &mut conn_c,
+        &IngestMessage::Capabilities(observable_caps(&session_b)),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+
+    assert_eq!(
+        claim_verdict(&daemon, &store, &session_a, event_a).await,
+        "review",
+        "session A, revealed first during the drain, must stay covered"
+    );
+    assert_eq!(
+        claim_verdict(&daemon, &store, &session_b, event_b).await,
+        "review",
+        "session B, the connection's last session, stays covered"
+    );
+    assert_eq!(
+        claim_verdict(&daemon, &store, &session_t, event_t).await,
+        "contradicted",
+        "an unrelated session is not downgraded"
+    );
+    drop(conn_c);
+}
