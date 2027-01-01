@@ -578,27 +578,52 @@ async fn run_one_cycle(
         }
     };
 
-    // Step 7: revocation BEFORE any bundle, same cycle.
+    // Step 7: revocation BEFORE any bundle, same cycle. A revocation that was skipped or could not
+    // be ingested (oversize, serialize or store error, no trust store) aborts bundle enabling for
+    // this cycle and reports a non-ok outcome: the "reject a just-revoked digest this cycle"
+    // guarantee cannot be met, so no bundle may be enabled on top of it (FORNX-543).
     if let Some(revocation_value) = &envelope.revocation {
-        match serde_json::to_vec(revocation_value) {
+        let failure = match serde_json::to_vec(revocation_value) {
             Ok(bytes) if bytes.len() <= fornax_types::policy::MAX_PAYLOAD_BYTES => {
-                crate::handle_policy_revocation_ingest(&state, bytes).await;
+                match crate::handle_policy_revocation_ingest(&state, bytes).await {
+                    crate::PolicyIngest::Processed => None,
+                    crate::PolicyIngest::Dropped => {
+                        Some("revocation ingest failed (no trust store or store error)".to_string())
+                    }
+                }
             }
             Ok(bytes) => {
                 tracing::warn!(
                     len = bytes.len(),
                     max = fornax_types::policy::MAX_PAYLOAD_BYTES,
-                    "policy poll: revocation entry exceeds the payload size limit, skipping"
+                    "policy poll: revocation entry exceeds the payload size limit"
                 );
+                Some(format!(
+                    "revocation entry of {} bytes exceeds the {} byte payload limit",
+                    bytes.len(),
+                    fornax_types::policy::MAX_PAYLOAD_BYTES
+                ))
             }
             Err(e) => {
-                tracing::warn!(error = %e, "policy poll: failed to re-serialize revocation entry, skipping");
+                tracing::warn!(error = %e, "policy poll: failed to re-serialize revocation entry");
+                Some("revocation entry could not be re-serialized".to_string())
             }
+        };
+        if let Some(detail) = failure {
+            return CycleOutcomeResult {
+                outcome: "revocation_failed",
+                detail: format!(
+                    "{detail}; {} bundle(s) not enabled this cycle",
+                    envelope.bundles.len()
+                ),
+                bundles_received: 0,
+            };
         }
     }
 
     // Step 8: bundles, bounded by MAX_BUNDLES_PER_RESPONSE, each submission
-    // independent.
+    // independent. A bundle that is truncated, oversize, unserializable or dropped at ingest is a
+    // failure of the cycle, not a silent skip.
     let total = envelope.bundles.len();
     if total > MAX_BUNDLES_PER_RESPONSE {
         tracing::warn!(
@@ -608,11 +633,13 @@ async fn run_one_cycle(
         );
     }
     let mut processed = 0usize;
+    let mut dropped = total.saturating_sub(MAX_BUNDLES_PER_RESPONSE);
     for bundle_value in envelope.bundles.iter().take(MAX_BUNDLES_PER_RESPONSE) {
         let bytes = match serde_json::to_vec(bundle_value) {
             Ok(b) => b,
             Err(e) => {
                 tracing::warn!(error = %e, "policy poll: failed to re-serialize bundle entry, skipping");
+                dropped += 1;
                 continue;
             }
         };
@@ -622,18 +649,25 @@ async fn run_one_cycle(
                 max = fornax_types::policy::MAX_PAYLOAD_BYTES,
                 "policy poll: bundle entry exceeds the payload size limit, skipping"
             );
+            dropped += 1;
             continue;
         }
         // Step 9: submitted in full every cycle, regardless of whether it
         // looks unchanged -- see this module's top doc comment.
-        crate::handle_policy_bundle_ingest(&state, bytes).await;
-        processed += 1;
+        match crate::handle_policy_bundle_ingest(&state, bytes).await {
+            crate::PolicyIngest::Processed => processed += 1,
+            crate::PolicyIngest::Dropped => dropped += 1,
+        }
     }
 
     CycleOutcomeResult {
-        outcome: "ok",
+        outcome: if dropped == 0 {
+            "ok"
+        } else {
+            "bundle_ingest_failed"
+        },
         detail: format!(
-            "processed {processed} of {total} bundle(s); revocation_present={}",
+            "processed {processed} of {total} bundle(s), {dropped} dropped; revocation_present={}",
             envelope.revocation.is_some()
         ),
         bundles_received: processed,
@@ -1470,6 +1504,136 @@ mod tests {
             .as_ref()
             .expect("a rejection should be recorded");
         assert_eq!(rejection.code, "revoked");
+    }
+
+    fn oversize_entry() -> serde_json::Value {
+        serde_json::json!({ "pad": "x".repeat(fornax_types::policy::MAX_PAYLOAD_BYTES + 1024) })
+    }
+
+    /// FORNX-543: a revocation that cannot be ingested must not let the same cycle enable bundles
+    /// (the "reject a just-revoked digest this cycle" guarantee would not hold) and must not report
+    /// ok.
+    #[tokio::test]
+    async fn t21_oversize_revocation_aborts_bundle_enabling_and_reports_failure() {
+        let _guard = ENV_LOCK.lock().await;
+        let key = signing_key(3);
+        let trust = build_trust_store("k1", &key);
+        let fixture = test_fixture(Some(trust)).await;
+        let (bundle, _digest) =
+            build_bundle_envelope("k1", &key, "cloud-1", 1, "org-1", uuid::Uuid::new_v4());
+        let response = json_response(
+            200,
+            &serde_json::json!({
+                "schema_version": 1,
+                "device_id": "device-1",
+                "issuer": "fornax-cloud:org-1",
+                "server_time": "2026-01-01T00:00:00Z",
+                "bundles": [bundle],
+                "revocation": oversize_entry(),
+            }),
+        );
+        let server = TestServer::start(move || response.clone()).await;
+        let config = test_config(server.url(), Duration::from_secs(900));
+
+        let outcome = run_allowlisted(&fixture, config).await;
+        assert_eq!(outcome.outcome, "revocation_failed");
+        assert_eq!(outcome.bundles_received, 0);
+        let snapshot = fixture.state.policy.read().await;
+        assert!(
+            snapshot.state.active.is_none(),
+            "no bundle may be enabled in a cycle whose revocation was not ingested"
+        );
+    }
+
+    /// Without a trust store the revocation is dropped, so it is a failure too, and bundles are
+    /// not counted as received.
+    #[tokio::test]
+    async fn t22_dropped_revocation_and_dropped_bundles_are_failures_not_ok() {
+        let _guard = ENV_LOCK.lock().await;
+        let key = signing_key(3);
+        let trust = build_trust_store("k1", &key);
+        let (bundle, digest) =
+            build_bundle_envelope("k1", &key, "cloud-1", 1, "org-1", uuid::Uuid::new_v4());
+        let revocation = build_revocation_envelope("k1", &key, "cloud-1", 1, &digest);
+
+        let no_trust = test_fixture(None).await;
+        let with_revocation = json_response(
+            200,
+            &serde_json::json!({
+                "schema_version": 1, "device_id": "device-1", "issuer": "fornax-cloud:org-1",
+                "server_time": "2026-01-01T00:00:00Z",
+                "bundles": [bundle.clone()], "revocation": revocation,
+            }),
+        );
+        let server = TestServer::start(move || with_revocation.clone()).await;
+        let outcome = run_allowlisted(
+            &no_trust,
+            test_config(server.url(), Duration::from_secs(900)),
+        )
+        .await;
+        assert_eq!(outcome.outcome, "revocation_failed");
+
+        let bundles_only = json_response(
+            200,
+            &serde_json::json!({
+                "schema_version": 1, "device_id": "device-1", "issuer": "fornax-cloud:org-1",
+                "server_time": "2026-01-01T00:00:00Z",
+                "bundles": [bundle.clone()], "revocation": null,
+            }),
+        );
+        let server = TestServer::start(move || bundles_only.clone()).await;
+        let no_trust = test_fixture(None).await;
+        let outcome = run_allowlisted(
+            &no_trust,
+            test_config(server.url(), Duration::from_secs(900)),
+        )
+        .await;
+        assert_eq!(outcome.outcome, "bundle_ingest_failed");
+        assert_eq!(outcome.bundles_received, 0);
+        assert!(outcome.detail.contains("1 dropped"), "{}", outcome.detail);
+
+        // With a trust store the same bundle is processed and the cycle is ok.
+        let fixture = test_fixture(Some(trust)).await;
+        let ok = json_response(
+            200,
+            &serde_json::json!({
+                "schema_version": 1, "device_id": "device-1", "issuer": "fornax-cloud:org-1",
+                "server_time": "2026-01-01T00:00:00Z",
+                "bundles": [bundle], "revocation": null,
+            }),
+        );
+        let server = TestServer::start(move || ok.clone()).await;
+        let outcome = run_allowlisted(
+            &fixture,
+            test_config(server.url(), Duration::from_secs(900)),
+        )
+        .await;
+        assert_eq!(outcome.outcome, "ok");
+        assert_eq!(outcome.bundles_received, 1);
+    }
+
+    #[tokio::test]
+    async fn t23_oversize_bundle_is_counted_as_a_failure() {
+        let _guard = ENV_LOCK.lock().await;
+        let key = signing_key(3);
+        let trust = build_trust_store("k1", &key);
+        let fixture = test_fixture(Some(trust)).await;
+        let response = json_response(
+            200,
+            &serde_json::json!({
+                "schema_version": 1, "device_id": "device-1", "issuer": "fornax-cloud:org-1",
+                "server_time": "2026-01-01T00:00:00Z",
+                "bundles": [oversize_entry()], "revocation": null,
+            }),
+        );
+        let server = TestServer::start(move || response.clone()).await;
+        let outcome = run_allowlisted(
+            &fixture,
+            test_config(server.url(), Duration::from_secs(900)),
+        )
+        .await;
+        assert_eq!(outcome.outcome, "bundle_ingest_failed");
+        assert_eq!(outcome.bundles_received, 0);
     }
 
     /// A hostile/stale bundle (sequence not advanced) is rejected via the

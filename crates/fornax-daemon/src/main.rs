@@ -1436,10 +1436,10 @@ async fn handle_message(
             }
         }
         IngestMessage::PolicyBundle { envelope } => {
-            handle_policy_bundle_ingest(state, envelope.into_bytes()).await;
+            let _ = handle_policy_bundle_ingest(state, envelope.into_bytes()).await;
         }
         IngestMessage::PolicyRevocation { envelope } => {
-            handle_policy_revocation_ingest(state, envelope.into_bytes()).await;
+            let _ = handle_policy_revocation_ingest(state, envelope.into_bytes()).await;
         }
         IngestMessage::Claim(mut claim) => {
             *session_hint = Some(claim.session_id.clone());
@@ -1507,13 +1507,22 @@ async fn handle_message(
 /// ordinary rejection outcome, not an ingest failure, and a genuine store
 /// failure is logged, matching every other ingest arm's best-effort
 /// posture.
-async fn handle_policy_bundle_ingest(state: &AppState, envelope_bytes: Vec<u8>) {
+/// Whether a policy envelope was actually examined. `Dropped` means it never reached a verdict (no
+/// trust store, or a store failure), which the policy poller must not report as a healthy cycle
+/// (FORNX-543). A cryptographic rejection is still `Processed`: it is an ordinary outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PolicyIngest {
+    Processed,
+    Dropped,
+}
+
+async fn handle_policy_bundle_ingest(state: &AppState, envelope_bytes: Vec<u8>) -> PolicyIngest {
     let Some(trusted) = state.trust.as_ref() else {
         tracing::warn!(
             "dropping policy bundle ingest message: no trust store configured \
              (set FORNAX_POLICY_TRUST_STORE or create <home>/policy-trust.json)"
         );
-        return;
+        return PolicyIngest::Dropped;
     };
 
     let now = Utc::now();
@@ -1525,7 +1534,7 @@ async fn handle_policy_bundle_ingest(state: &AppState, envelope_bytes: Vec<u8>) 
         Ok(outcome) => outcome,
         Err(e) => {
             tracing::error!(error = %e, "policy bundle submission failed");
-            return;
+            return PolicyIngest::Dropped;
         }
     };
 
@@ -1574,6 +1583,7 @@ async fn handle_policy_bundle_ingest(state: &AppState, envelope_bytes: Vec<u8>) 
             });
         }
     }
+    PolicyIngest::Processed
 }
 
 /// FORNX-123: submits a policy revocation list envelope to the store and
@@ -1583,13 +1593,16 @@ async fn handle_policy_bundle_ingest(state: &AppState, envelope_bytes: Vec<u8>) 
 /// in-memory snapshot after every successful apply/confirm so revocation
 /// takes effect immediately in a running daemon rather than at next
 /// restart.
-async fn handle_policy_revocation_ingest(state: &AppState, envelope_bytes: Vec<u8>) {
+async fn handle_policy_revocation_ingest(
+    state: &AppState,
+    envelope_bytes: Vec<u8>,
+) -> PolicyIngest {
     let Some(trusted) = state.trust.as_ref() else {
         tracing::warn!(
             "dropping policy revocation ingest message: no trust store configured \
              (set FORNAX_POLICY_TRUST_STORE or create <home>/policy-trust.json)"
         );
-        return;
+        return PolicyIngest::Dropped;
     };
 
     let now = Utc::now();
@@ -1601,7 +1614,7 @@ async fn handle_policy_revocation_ingest(state: &AppState, envelope_bytes: Vec<u
         Ok(outcome) => outcome,
         Err(e) => {
             tracing::error!(error = %e, "policy revocation submission failed");
-            return;
+            return PolicyIngest::Dropped;
         }
     };
 
@@ -1647,6 +1660,7 @@ async fn handle_policy_revocation_ingest(state: &AppState, envelope_bytes: Vec<u
             );
         }
     }
+    PolicyIngest::Processed
 }
 
 /// `GET /api/policy` (FORNX-119): the local policy cache's status. Never
