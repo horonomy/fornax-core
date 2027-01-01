@@ -171,26 +171,55 @@ impl Store {
         envelope_json: &str,
     ) -> Result<()> {
         let head = verified.head();
-        sqlx::query(
+        // `checkpoint_seq` is stored as INTEGER (i64); a larger value would
+        // wrap and sort below every stored receipt.
+        let checkpoint_seq = i64::try_from(verified.checkpoint_seq()).map_err(|_| {
+            StoreError::AuditLedgerCorrupt(format!(
+                "checkpoint_seq {} does not fit the store's integer column",
+                verified.checkpoint_seq()
+            ))
+        })?;
+        // Insert-only (FORNX-552): a receipt for an existing sequence is never
+        // replaced. An identical re-insert is an idempotent no-op; a different
+        // one is an error, because it would rewrite countersigned evidence.
+        let inserted = sqlx::query(
             "INSERT INTO audit_checkpoints
                 (checkpoint_seq, head_ledger_seq, head_entry_hash, issued_at, device_id, envelope)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(checkpoint_seq) DO UPDATE SET
-                head_ledger_seq = excluded.head_ledger_seq,
-                head_entry_hash = excluded.head_entry_hash,
-                issued_at = excluded.issued_at,
-                device_id = excluded.device_id,
-                envelope = excluded.envelope",
+             ON CONFLICT(checkpoint_seq) DO NOTHING",
         )
-        .bind(verified.checkpoint_seq() as i64)
+        .bind(checkpoint_seq)
         .bind(head.ledger_seq)
         .bind(&head.entry_hash)
         .bind(verified.issued_at())
         .bind(verified.device_id())
         .bind(envelope_json)
         .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if inserted == 1 {
+            return Ok(());
+        }
+        let existing = sqlx::query_as::<_, AuditCheckpointRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT {RECEIPT_COLUMNS} FROM audit_checkpoints WHERE checkpoint_seq = ?1"
+        )))
+        .bind(checkpoint_seq)
+        .fetch_one(&self.pool)
         .await?;
-        Ok(())
+        let existing = AuditCheckpointReceipt::from(existing);
+        let same = existing.head_ledger_seq == head.ledger_seq
+            && existing.head_entry_hash == head.entry_hash
+            && existing.issued_at == verified.issued_at()
+            && existing.device_id == verified.device_id()
+            && existing.envelope == envelope_json;
+        if same {
+            Ok(())
+        } else {
+            Err(StoreError::AuditLedgerCorrupt(format!(
+                "a different receipt is already stored for checkpoint_seq {checkpoint_seq}; \
+                 receipts are append-only"
+            )))
+        }
     }
 
     /// Every stored checkpoint receipt, oldest (`checkpoint_seq`) first.
@@ -562,6 +591,88 @@ mod store_integration_tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].1, CheckpointConsistencyVerdict::Consistent);
 
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// FORNX-552: receipts are insert-only. An identical re-insert is a no-op,
+    /// a different receipt for the same sequence is refused, and the stored
+    /// row is never changed.
+    #[tokio::test]
+    async fn a_receipt_for_an_existing_sequence_is_never_replaced() {
+        let path = tmp_db_path("insert-only");
+        let store = Store::open(&path).await.expect("open db");
+        let tail = store
+            .append_audit_event(&sample_event(0), now())
+            .await
+            .expect("append event");
+        let key = signing_key(41);
+        let (verified, bytes) =
+            verified_checkpoint("k1", &key, 1, tail.seq, &tail.entry_hash, "device-abc");
+        let json = String::from_utf8(bytes).unwrap();
+        store
+            .store_audit_checkpoint_receipt(&verified, &json)
+            .await
+            .expect("first store");
+
+        store
+            .store_audit_checkpoint_receipt(&verified, &json)
+            .await
+            .expect("an identical re-insert is an idempotent no-op");
+
+        let other_hash = format!("sha256:{}", "c".repeat(64));
+        let (forged, forged_bytes) =
+            verified_checkpoint("k1", &key, 1, tail.seq, &other_hash, "device-abc");
+        let forged_json = String::from_utf8(forged_bytes).unwrap();
+        let err = store
+            .store_audit_checkpoint_receipt(&forged, &forged_json)
+            .await
+            .expect_err("a different receipt for the same sequence must be refused");
+        assert!(err.to_string().contains("append-only"), "{err}");
+
+        let all = store.audit_checkpoint_receipts().await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].head_entry_hash, tail.entry_hash, "row unchanged");
+        assert_eq!(all[0].envelope, json);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// FORNX-552: UPDATE and DELETE on `audit_checkpoints` are refused by the
+    /// database itself, including from a second, raw connection (the
+    /// "direct SQL" caller `audit_integrity_gate.rs` models).
+    #[tokio::test]
+    async fn update_and_delete_on_receipts_are_refused_by_the_database() {
+        let path = tmp_db_path("no-update-delete");
+        let store = Store::open(&path).await.expect("open db");
+        let tail = store
+            .append_audit_event(&sample_event(0), now())
+            .await
+            .expect("append event");
+        let key = signing_key(41);
+        let (verified, bytes) =
+            verified_checkpoint("k1", &key, 1, tail.seq, &tail.entry_hash, "device-abc");
+        store
+            .store_audit_checkpoint_receipt(&verified, &String::from_utf8(bytes).unwrap())
+            .await
+            .expect("store receipt");
+
+        let raw = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect(&format!("sqlite:{}", path.display()))
+            .await
+            .expect("second raw connection");
+        let update = sqlx::query("UPDATE audit_checkpoints SET head_entry_hash = 'x'")
+            .execute(&raw)
+            .await
+            .expect_err("UPDATE must be refused");
+        assert!(update.to_string().contains("append-only"), "{update}");
+        let delete = sqlx::query("DELETE FROM audit_checkpoints")
+            .execute(&raw)
+            .await
+            .expect_err("DELETE must be refused");
+        assert!(delete.to_string().contains("append-only"), "{delete}");
+
+        let all = store.audit_checkpoint_receipts().await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].head_entry_hash, tail.entry_hash);
         std::fs::remove_file(&path).ok();
     }
 
