@@ -72,6 +72,38 @@ fn looks_like_env_secret_assignment(s: &str) -> bool {
 /// `@` of the authority is removed; the rest of the URL is kept.
 const MAX_USERINFO_SCAN: usize = 512;
 
+/// Schemes whose URLs carry `user:password@host` far more often than `host:port/path@x`.
+fn url_scheme_bears_credentials(head: &str) -> bool {
+    let before = head.strip_suffix("://").unwrap_or(head);
+    let scheme: String = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<String>()
+        .to_ascii_lowercase();
+    matches!(
+        scheme.as_str(),
+        "redis"
+            | "rediss"
+            | "postgres"
+            | "postgresql"
+            | "mysql"
+            | "mariadb"
+            | "mongodb"
+            | "mongodb+srv"
+            | "amqp"
+            | "amqps"
+            | "ftp"
+            | "ftps"
+            | "sftp"
+            | "smtp"
+            | "smtps"
+    )
+}
+
 fn floor_char_boundary(s: &str, index: usize) -> usize {
     let mut i = index.min(s.len());
     while !s.is_char_boundary(i) {
@@ -98,9 +130,17 @@ fn redact_url_userinfo(line: &str) -> String {
         // (no ':' before the '@') and a legitimate '@' in a path (`/@scope/pkg`) are left alone.
         let userinfo_has_password = match authority.find('@') {
             Some(first_at) => authority[..first_at].contains(':'),
-            None => authority.rsplit_once(':').is_some_and(|(_, port)| {
-                port.is_empty() || !port.chars().all(|c| c.is_ascii_digit())
-            }),
+            None => {
+                let credential_scheme = url_scheme_bears_credentials(head);
+                !authority.starts_with('[')
+                    && authority.rsplit_once(':').is_some_and(|(_, port)| {
+                        port.is_empty()
+                            || !port.chars().all(|c| c.is_ascii_digit())
+                            // `scheme://user:123/x@host`: for database/broker/file-transfer
+                            // schemes a numeric "port" followed by a later '@' is a password.
+                            || credential_scheme
+                    })
+            }
         };
         if userinfo_has_password {
             // Bounded scan (a password longer than this is not scanned past): keeps the cost per
@@ -196,12 +236,23 @@ fn is_name_like(text: &str, exempt_ids: bool) -> bool {
     } else {
         text
     };
-    text.split(['-', '_', '.']).all(|piece| {
-        piece.len() <= 5
-            || (exempt_ids && (is_hex_of_len(piece, 40) || is_uuid(piece)))
+    // At most two short pieces may mix letters and digits (`15T12` in a timestamp, `v0`): a grouped
+    // product-style key (`AB12C-DE34F-GH56J-...`, `a1b2-c3d4-e5f6-...`) has many.
+    let mut mixed_short = 0;
+    let name_like = text.split(['-', '_', '.']).all(|piece| {
+        let mixed = piece.chars().any(|c| c.is_ascii_digit())
+            && piece.chars().any(|c| c.is_ascii_alphabetic());
+        if piece.len() <= 5 {
+            if mixed {
+                mixed_short += 1;
+            }
+            return true;
+        }
+        (exempt_ids && (is_hex_of_len(piece, 40) || is_uuid(piece)))
             || piece.chars().all(|c| c.is_ascii_digit())
             || piece.chars().all(|c| c.is_ascii_lowercase())
-    })
+    });
+    name_like && mixed_short <= 2
 }
 
 /// Replace a UUID that sits between separators (`...-<uuid>.jsonl`) with a short placeholder,
@@ -248,9 +299,12 @@ fn redact_run(run: &str, exempt_ids: bool) -> String {
         || is_path_like(run)
         || (run.contains('/') && !looks_like_slashed_base64(run));
     if per_component {
+        let mut after_credential_component = false;
         run.split('/')
             .map(|component| {
-                if is_secret_and_not_a_name(component, exempt_ids) {
+                let ids_exempt = exempt_ids && !after_credential_component;
+                after_credential_component = names_a_credential(component);
+                if is_secret_and_not_a_name(component, ids_exempt) {
                     "[REDACTED]"
                 } else {
                     component
@@ -327,6 +381,15 @@ fn names_a_credential(word: &str) -> bool {
         })
 }
 
+/// `NAME=value` / `"name":"value"` / `--flag=value`: does the part before the first `=` or `:` name
+/// a credential? A token with no assignment has no name side.
+fn token_names_credential(token: &str) -> bool {
+    match token.find(['=', ':']) {
+        Some(pos) => names_a_credential(&token[..pos]),
+        None => false,
+    }
+}
+
 /// Redact secret-shaped runs inside a whitespace-delimited token. Quotes,
 /// commas, colons, braces and other punctuation split a token into runs, so
 /// `{"api_key":"<secret>"}` and `Bearer <secret>` inside quotes are caught
@@ -370,11 +433,14 @@ pub fn redact_text(input: &str) -> String {
             redact_url_userinfo(line)
                 .split_whitespace()
                 .map(|token| {
-                    // Credential context: the previous token (`Bearer <v>`, `--api-key <v>`) or the
-                    // text inside this token before the value (`"api_key":"<v>"`, `token=<v>`).
-                    let in_token = names_a_credential(token);
+                    // Credential context: the previous token (`Bearer <v>`, `--api-key <v>`) or the NAME
+                    // side of this token (`"api_key":"<v>"`, `token=<v>`). A credential word that is
+                    // only a directory in a path (`/etc/auth/key/...`) does not count here; path
+                    // components after such a word are handled in `redact_run`.
+                    let in_token = token_names_credential(token);
                     let exempt_ids = !(previous_names_credential || in_token);
-                    previous_names_credential = in_token;
+                    previous_names_credential =
+                        in_token || (!token.contains('/') && names_a_credential(token));
                     redact_token(token, exempt_ids)
                 })
                 .collect::<Vec<_>>()
@@ -762,5 +828,47 @@ mod tests {
     fn ipv6_authority_is_not_mistaken_for_userinfo() {
         let input = "curl http://[::1]:8080/x@y";
         assert_eq!(redact_text(input), input);
+    }
+
+    #[test]
+    fn grouped_product_keys_are_redacted_but_timestamps_in_names_are_kept() {
+        for key in [
+            "AB12C-DE34F-GH56J-KL78M-NP90Q",
+            "a1b2-c3d4-e5f6-g7h8-i9j0-k1l2",
+        ] {
+            let out = redact_text(&format!("license {key} ok"));
+            assert!(!out.contains(key), "{out}");
+        }
+        let name = "./rollout-2026-10-15T12-00-00-550e8400-e29b-41d4-a716-446655440000.jsonl";
+        assert_eq!(redact_text(name), name);
+    }
+
+    #[test]
+    fn digit_prefixed_passwords_in_database_urls_are_redacted() {
+        for url in [
+            "postgres://user:123/ab@db.example.com/x",
+            "redis://default:9?z#@cache.example.com:6379/0",
+        ] {
+            let out = redact_text(&format!("connect {url} ok"));
+            assert!(!out.contains("123/ab") && !out.contains("9?z"), "{out}");
+            assert!(out.contains(".example.com"), "{out}");
+        }
+        let plain = "curl https://example.com:8443/users/a@b";
+        assert_eq!(redact_text(plain), plain);
+    }
+
+    #[test]
+    fn credential_words_in_directory_names_do_not_redact_ordinary_paths() {
+        let sha = "4f0c2a9b7d1e3a5c6b8d0e2f4a6c8e0b1d3f5a7c";
+        let path = format!(
+            "ls /etc/auth/keys/pkg2/rollout-2026-10-15-12345678.conf and docs/keys/{sha}.patch"
+        );
+        let out = redact_text(&path);
+        assert!(
+            out.contains("/etc/auth/keys/pkg2/rollout-2026-10-15-12345678.conf"),
+            "{out}"
+        );
+        // but an id directly after a credential-named component is treated as a secret
+        assert!(!redact_text(&format!("open /reset/{sha}")).contains(&sha[..12]));
     }
 }
