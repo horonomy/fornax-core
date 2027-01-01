@@ -10,7 +10,7 @@ use std::time::Duration;
 #[test]
 fn bridge_does_not_connect_before_it_has_a_line_to_forward() {
     // A short path: `sockaddr_un` is limited to ~104 bytes on macOS.
-    let home = std::path::PathBuf::from(format!("/tmp/fx-lc-{}", &uuid_suffix()));
+    let home = std::path::PathBuf::from(format!("/tmp/fx-lc-{}", uuid_suffix()));
     std::fs::create_dir_all(&home).unwrap();
     let sock = home.join("fornax.sock");
     let listener = UnixListener::bind(&sock).unwrap();
