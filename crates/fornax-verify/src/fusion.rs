@@ -901,20 +901,57 @@ impl GraphSource {
     }
 }
 
+/// The claim's findings with only the newest one per verifier kept. A verifier
+/// rerun leaves its old row in place and inserts a new one, so projecting every
+/// row would let a superseded `Verified` keep counting after the verifier has
+/// since reported `Review`/`Unverified`. Newest is by `computed_at` (as an
+/// instant when both parse, else by string), then by `id`, so the choice is
+/// deterministic.
+fn latest_per_verifier(claim: &Claim, findings: &[Finding]) -> Vec<Finding> {
+    use std::cmp::Ordering;
+    fn newer(a: &Finding, b: &Finding) -> bool {
+        let by_time = match (
+            chrono::DateTime::parse_from_rfc3339(&a.computed_at),
+            chrono::DateTime::parse_from_rfc3339(&b.computed_at),
+        ) {
+            (Ok(x), Ok(y)) => x.cmp(&y),
+            _ => a.computed_at.cmp(&b.computed_at),
+        };
+        match by_time {
+            Ordering::Equal => a.id > b.id,
+            other => other == Ordering::Greater,
+        }
+    }
+    let mut latest: BTreeMap<&str, &Finding> = BTreeMap::new();
+    for f in findings.iter().filter(|f| f.claim_id == claim.id) {
+        match latest.get(f.verifier_name.as_str()) {
+            Some(current) if !newer(f, current) => {}
+            _ => {
+                latest.insert(f.verifier_name.as_str(), f);
+            }
+        }
+    }
+    latest.into_values().cloned().collect()
+}
+
 /// The one rule for which graph fusion runs over: the persisted `real` graph
 /// when it has any link or missing-evidence note, else [`project_graph`] over
 /// the claim's `findings`. Nothing on the live claim path writes graph rows
 /// yet, so the fallback is today's actual production path; every consumer that
 /// fuses a claim (daemon `compute_fusion`, `fornax receipt issue`,
 /// `fornax corpus mine`) uses this so they cannot disagree about it.
-/// `findings` may hold other claims' rows; [`project_graph`] filters.
+/// `findings` may hold other claims' rows and superseded reruns; only the
+/// newest finding per verifier for `claim` is projected.
 pub fn graph_or_projection(
     real: EvidenceGraph,
     claim: &Claim,
     findings: &[Finding],
 ) -> (EvidenceGraph, GraphSource) {
     if real.links.is_empty() && real.missing.is_empty() {
-        (project_graph(claim, findings), GraphSource::Projected)
+        (
+            project_graph(claim, &latest_per_verifier(claim, findings)),
+            GraphSource::Projected,
+        )
     } else {
         (real, GraphSource::Graph)
     }
@@ -1949,6 +1986,36 @@ mod fusion_tests {
         assert_eq!(graph.links.len(), 1);
         assert_eq!(graph.links[0].relation, EvidenceRelation::Supports);
         assert_eq!(graph.links[0].evidence_id, ev.id);
+    }
+
+    #[test]
+    fn graph_or_projection_lets_a_newer_finding_supersede_the_same_verifiers_older_one() {
+        let c = claim();
+        let ev = evidence(EvidenceKind::ExitCode, "2026-01-01T00:00:00Z");
+        let mut old = finding(c.id, Verdict::Verified, vec![ev.id], "v");
+        old.computed_at = "2026-01-01T00:00:00Z".to_string();
+        let mut newer = finding(c.id, Verdict::Unverified, vec![], "v");
+        newer.computed_at = "2026-01-02T00:00:00Z".to_string();
+        // Input order must not matter.
+        for findings in [vec![old.clone(), newer.clone()], vec![newer, old]] {
+            let (graph, _) = graph_or_projection(EvidenceGraph::default(), &c, &findings);
+            assert!(
+                graph.links.is_empty() && graph.missing.is_empty(),
+                "a superseded Verified must not keep supporting the claim: {graph:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn graph_or_projection_keeps_the_latest_finding_of_each_distinct_verifier() {
+        let c = claim();
+        let ev = evidence(EvidenceKind::ExitCode, "2026-01-01T00:00:00Z");
+        let mut a = finding(c.id, Verdict::Verified, vec![ev.id], "a");
+        a.computed_at = "2026-01-01T00:00:00Z".to_string();
+        let mut b = finding(c.id, Verdict::Verified, vec![ev.id], "b");
+        b.computed_at = "2026-01-01T00:00:00Z".to_string();
+        let (graph, _) = graph_or_projection(EvidenceGraph::default(), &c, &[a, b]);
+        assert_eq!(graph.links.len(), 2, "two verifiers are two votes");
     }
 
     #[test]
