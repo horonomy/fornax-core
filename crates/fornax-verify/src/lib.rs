@@ -3141,7 +3141,7 @@ mod tests {
     /// FORNX-485: matching on a long, digit-bearing absolute path works at the
     /// verifier layer, i.e. before the daemon's ingest redaction (which erases
     /// such a path from stored evidence; see the daemon test
-    /// `redacted_absolute_path_command_never_verifies_and_secrets_stay_redacted`).
+    /// `absolute_path_command_is_stored_and_secrets_stay_redacted`).
     /// Synthetic path.
     #[test]
     fn an_absolute_path_claim_binds_the_same_absolute_path_row() {
