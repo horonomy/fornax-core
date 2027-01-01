@@ -1643,8 +1643,10 @@ pub(crate) enum PolicyIngest {
 /// The ingest itself may already be durably applied (a revocation is enforced
 /// at the store whenever a bundle is submitted), but the in-memory snapshot is
 /// then older than the store, so a poll cycle must not report `ok`. The usable
-/// set is cleared so enforcement falls back to the baseline rather than
-/// serving a policy that may have just been revoked.
+/// set and loaded slot are cleared so the status surface and posture report
+/// `degraded` rather than a policy that may have just been revoked. Nothing
+/// enforces on these fields today (they feed `compute_posture` and the
+/// status endpoint); `state` and `diagnostics` are left as they were.
 async fn apply_policy_reload(
     state: &AppState,
     loaded: Result<fornax_store::policy_cache::PolicyCacheLoad, fornax_store::StoreError>,
