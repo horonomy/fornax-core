@@ -1312,6 +1312,12 @@ mod tests {
             crate::handle_policy_bundle_ingest(&fixture.state, bundle_bytes).await,
             crate::PolicyIngest::Processed
         );
+        // Processed alone also covers a rejected envelope: the bundle must
+        // really have activated, or the fault tests above prove nothing.
+        assert!(
+            fixture.state.policy.read().await.loaded_slot.is_some(),
+            "the control bundle must activate and load"
+        );
         assert_eq!(
             crate::handle_policy_revocation_ingest(&fixture.state, revocation_bytes).await,
             crate::PolicyIngest::Processed
