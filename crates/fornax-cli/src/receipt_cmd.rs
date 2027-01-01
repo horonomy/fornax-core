@@ -116,9 +116,11 @@ async fn issue(
         .find(|c| c.id.to_string() == claim_id)
         .ok_or_else(|| anyhow::anyhow!("no claim {claim_id} found in session {session_id}"))?;
 
-    let graph = store
-        .evidence_graph_for_claim(&claim.id.to_string(), session_id)
-        .await?;
+    // FORNX-539: same graph the daemon fuses over: the persisted graph, else a
+    // projection of this claim's findings (nothing writes graph rows yet).
+    let finding_rows = store.findings_for_session(session_id).await?;
+    let graph =
+        crate::graph_resolution::resolved_graph(&store, &claim, session_id, &finding_rows).await?;
     // FORNX-441: a signed receipt is exactly the surface where admitting
     // forged, unregistered-sensor, cross-session, or already-replayed
     // evidence would matter most -- `admitted_evidence_for_claim` is the
