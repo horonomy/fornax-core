@@ -70,6 +70,16 @@ fn looks_like_env_secret_assignment(s: &str) -> bool {
 /// Replace credentials embedded in URL userinfo (`scheme://user:secret@host/...`,
 /// `https://x-access-token:<token>@github.com/...`). Everything before the last
 /// `@` of the authority is removed; the rest of the URL is kept.
+const MAX_USERINFO_SCAN: usize = 512;
+
+fn floor_char_boundary(s: &str, index: usize) -> usize {
+    let mut i = index.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 fn redact_url_userinfo(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
@@ -82,35 +92,36 @@ fn redact_url_userinfo(line: &str) -> String {
             })
             .unwrap_or(tail.len());
         let (authority, after) = tail.split_at(authority_end);
+        // `user:secret` before the first '@' means a password may follow that itself contains
+        // `/`, `?`, `#`, quotes or another '@', ending the "strict" authority early. Then the
+        // userinfo runs to the LAST '@' of the whitespace-delimited token (fail closed). `git@host`
+        // (no ':' before the '@') and a legitimate '@' in a path (`/@scope/pkg`) are left alone.
+        let userinfo_has_password = match authority.find('@') {
+            Some(first_at) => authority[..first_at].contains(':'),
+            None => authority.rsplit_once(':').is_some_and(|(user, port)| {
+                !user.is_empty() && !port.is_empty() && !port.chars().all(|c| c.is_ascii_digit())
+            }),
+        };
+        if userinfo_has_password {
+            // Bounded scan (a password longer than this is not scanned past): keeps the cost per
+            // `://` constant so adversarial input cannot make redaction quadratic.
+            let limit = floor_char_boundary(tail, MAX_USERINFO_SCAN);
+            let token_end = tail[..limit].find(char::is_whitespace).unwrap_or(limit);
+            if let Some(at) = tail[..token_end].rfind('@') {
+                out.push_str("[REDACTED]");
+                out.push_str(&tail[at..token_end]);
+                rest = &tail[token_end..];
+                continue;
+            }
+        }
         match authority.rfind('@') {
             Some(at) => {
                 out.push_str("[REDACTED]");
                 out.push_str(&authority[at..]);
-                rest = after;
             }
-            None => {
-                // Fail closed: a password may itself contain `/`, `?`, `#` or quotes, ending the
-                // "strict" authority early. If the authority looks like `user:pass...` (a `:`
-                // followed by a non-numeric port) and a later `@` exists in the same whitespace-
-                // delimited token, treat everything up to that last `@` as userinfo. A legitimate
-                // `@` in a path (`/@scope/pkg`) has no such `user:` prefix and is left alone.
-                let looks_like_userinfo = authority.rsplit_once(':').is_some_and(|(_, port)| {
-                    port.is_empty() || !port.chars().all(|c| c.is_ascii_digit())
-                });
-                let token_end = tail.find(char::is_whitespace).unwrap_or(tail.len());
-                match tail[..token_end].rfind('@') {
-                    Some(at) if looks_like_userinfo => {
-                        out.push_str("[REDACTED]");
-                        out.push_str(&tail[at..token_end]);
-                        rest = &tail[token_end..];
-                    }
-                    _ => {
-                        out.push_str(authority);
-                        rest = after;
-                    }
-                }
-            }
+            None => out.push_str(authority),
         }
+        rest = after;
     }
     out.push_str(rest);
     out
@@ -118,7 +129,7 @@ fn redact_url_userinfo(line: &str) -> String {
 
 /// Roots of ordinary filesystem paths. A bare leading `/` is NOT enough to call
 /// a run a path: a base64 secret can start with `/` too, so an unknown root is
-/// judged as a whole run (fail closed).
+/// judged by `looks_like_slashed_base64` first (fail closed).
 const PATH_ROOTS: &[&str] = &[
     "usr",
     "Users",
@@ -162,15 +173,49 @@ fn is_path_like(run: &str) -> bool {
     }
 }
 
-/// Redact one maximal run of secret-alphabet characters. A path-like run
-/// (`/usr/...`, `./target/...`) is judged one component at a time so ordinary
-/// paths with digits survive and a secret sitting in a path component is still
-/// caught; any other run is judged whole, because base64 secrets contain `/`.
+/// A run that can only be base64 (no `.`, `-`, `_`) with mixed case and a
+/// digit: the shape of an AWS-style secret, which may legitimately contain `/`.
+fn looks_like_slashed_base64(run: &str) -> bool {
+    run.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        && run.chars().any(|c| c.is_ascii_uppercase())
+        && run.chars().any(|c| c.is_ascii_lowercase())
+        && run.chars().any(|c| c.is_ascii_digit())
+}
+
+/// `<sha>..<sha>`, `<sha>.patch`, `<uuid>.jsonl`: dot-joined identifiers and short words. Every
+/// dotted piece must be a commit id / UUID or shorter than a secret would be.
+fn is_id_dotted_name(run: &str) -> bool {
+    run.contains('.')
+        && run
+            .split('.')
+            .all(|piece| is_hex_of_len(piece, 40) || is_uuid(piece) || piece.len() < 12)
+}
+
+/// Judge one `/`-component of a URL or path. Component names are built from short
+/// words, numbers and identifiers joined by `-`, `_` and `.` (`0001-pr-governance-
+/// migration.md`, `<sha>..<sha>`, `<sha>.patch`), so here a component is secret only
+/// when one of its pieces is itself secret-shaped: a `sk-ant-...` token or a JWT
+/// still has a long piece, while a hyphenated file name does not.
+fn path_component_is_secret(component: &str, exempt_ids: bool) -> bool {
+    component
+        .split(['-', '_', '.'])
+        .any(|piece| looks_like_generic_high_entropy_secret(piece, exempt_ids))
+}
+
+/// Redact one maximal run of secret-alphabet characters. URL remainders
+/// (`//host/path`), known-root and relative paths are judged one `/`-component at
+/// a time so ordinary URLs and paths with digits survive and a secret sitting in
+/// a component is still caught; any other run containing `/` is judged whole only
+/// when it is shaped like slashed base64, and per component otherwise.
 fn redact_run(run: &str, exempt_ids: bool) -> String {
-    if is_path_like(run) {
+    let per_component = run.starts_with("//")
+        || is_path_like(run)
+        || (run.contains('/') && !looks_like_slashed_base64(run));
+    if per_component {
         run.split('/')
             .map(|component| {
-                if looks_like_generic_high_entropy_secret(component, exempt_ids) {
+                if path_component_is_secret(component, exempt_ids) {
                     "[REDACTED]"
                 } else {
                     component
@@ -178,33 +223,49 @@ fn redact_run(run: &str, exempt_ids: bool) -> String {
             })
             .collect::<Vec<_>>()
             .join("/")
-    } else if looks_like_generic_high_entropy_secret(run, exempt_ids) {
+    } else if looks_like_generic_high_entropy_secret(run, exempt_ids)
+        && !(exempt_ids && is_id_dotted_name(run))
+    {
         "[REDACTED]".to_string()
     } else {
         run.to_string()
     }
 }
 
-const CREDENTIAL_WORDS: &[&str] = &[
+const CREDENTIAL_SEGMENTS: &[&str] = &[
     "token",
+    "tokens",
     "secret",
-    "key",
+    "secrets",
     "password",
     "passwd",
+    "pwd",
     "bearer",
     "authorization",
     "auth",
     "credential",
+    "credentials",
     "cookie",
-    "session_id",
+    "key",
+    "keys",
+    "apikey",
+    "pat",
 ];
 
 /// Whether a word (a preceding token, or the text before a value inside a token
-/// such as `"api_key":"`) names a credential. In that context even a 40-hex or
+/// such as `"api_key":"`) names a credential. Matching is per alphanumeric
+/// segment, so `api_key`, `--api-key` and `GITHUB_TOKEN` match while `monkey`,
+/// `author` and `session_id` do not. In a credential context even a 40-hex or
 /// UUID value is treated as a secret.
 fn names_a_credential(word: &str) -> bool {
-    let lower = word.to_ascii_lowercase();
-    CREDENTIAL_WORDS.iter().any(|w| lower.contains(w))
+    word.split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .any(|segment| {
+            CREDENTIAL_SEGMENTS.contains(&segment.as_str())
+                || segment.ends_with("token")
+                || segment.ends_with("secret")
+                || segment.ends_with("password")
+        })
 }
 
 /// Redact secret-shaped runs inside a whitespace-delimited token. Quotes,
@@ -509,5 +570,58 @@ mod tests {
         assert_eq!(v["api_key"], "[REDACTED]");
         assert_eq!(v["nested"]["token"][0], "[REDACTED]");
         assert_eq!(v["head"], sha);
+    }
+
+    #[test]
+    fn keeps_ordinary_urls_with_digits_and_long_paths() {
+        for input in [
+            "git push https://github.com/horonomy/fornax-core/pull/335",
+            "curl https://api.example.com/v1/organizations/12345/members",
+            "see docs/migration/0001-pr-governance-migration.md and v0.0.9/FORNX-545/fix/redactor_urls",
+            "cat crates/fornax-types/src/redact.rs crates/fornax-daemon/src/main.rs",
+        ] {
+            assert_eq!(redact_text(input), input);
+        }
+    }
+
+    #[test]
+    fn keeps_sha_ranges_patches_and_author_context() {
+        let a = "4f0c2a9b7d1e3a5c6b8d0e2f4a6c8e0b1d3f5a7c";
+        let b = "9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d";
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        for input in [
+            format!("git diff {a}..{b}"),
+            format!("git am {a}.patch"),
+            format!("git log --author {a}"),
+            format!("monkey {uuid} keyboard {a}"),
+        ] {
+            assert_eq!(redact_text(&input), input);
+        }
+        let v = redact_json(&serde_json::json!({ "session_id": uuid, "turn_id": uuid }));
+        assert_eq!(v["session_id"], uuid);
+        assert_eq!(v["turn_id"], uuid);
+    }
+
+    #[test]
+    fn redacts_the_whole_password_when_it_contains_an_at_sign_and_a_slash() {
+        let out = redact_text("git clone https://user:p@ss/word@host.example.com/x.git now");
+        assert!(!out.contains("p@ss"), "{out}");
+        assert!(!out.contains("word"), "{out}");
+        assert!(out.contains("@host.example.com/x.git now"), "{out}");
+        assert_eq!(
+            redact_text("ssh://git@host.example.com/x.git"),
+            "ssh://[REDACTED]@host.example.com/x.git"
+        );
+    }
+
+    #[test]
+    fn stays_linear_on_many_scheme_separators() {
+        let input = "https://a.example/x ".repeat(20_000) + &"://".repeat(50_000);
+        let started = std::time::Instant::now();
+        let _ = redact_text(&input);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "redact_text is not linear"
+        );
     }
 }
