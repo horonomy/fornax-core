@@ -403,10 +403,24 @@ fn names_a_credential(word: &str) -> bool {
 /// `NAME=value` / `"name":"value"` / `--flag=value`: does the part before the first `=` or `:` name
 /// a credential? A token with no assignment has no name side.
 fn token_names_credential(token: &str) -> bool {
-    match token.find(['=', ':']) {
-        Some(pos) => names_a_credential(&token[..pos]),
-        None => false,
-    }
+    // Every `=`/`:` in the token ends a name: in compact JSON (`{"id":1,"access_token":"<v>"}`)
+    // the credential key is not the first one. The name is the identifier run just before the
+    // separator.
+    token
+        .match_indices(['=', ':'])
+        .any(|(pos, _)| names_a_credential(trailing_name(&token[..pos])))
+}
+
+/// The identifier run at the end of `text`, ignoring closing quotes and brackets.
+fn trailing_name(text: &str) -> &str {
+    let text = text.trim_end_matches(|c: char| matches!(c, '"' | '\'' | '`' | ']' | ')'));
+    let start = text
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .last()
+        .map_or(text.len(), |(i, _)| i);
+    &text[start..]
 }
 
 /// A 64-hex SHA-256 digest with positive digest context (`sha256:<hex>`, `sha256-<hex>`,
@@ -492,6 +506,10 @@ pub fn redact_text(input: &str) -> String {
                     // side of this token (`"api_key":"<v>"`, `token=<v>`). A credential word that is
                     // only a directory in a path (`/etc/auth/key/...`) does not count here; path
                     // components after such a word are handled in `redact_run`.
+                    // A lone operator (`token = <v>`, `key => <v>`) carries the context across.
+                    if token.chars().all(|c| matches!(c, '=' | ':' | '>')) {
+                        return token.to_string();
+                    }
                     let in_token = token_names_credential(token);
                     let exempt_ids = !(previous_names_credential || in_token);
                     // A bare word (`git reset <sha>`, `cd auth <sha>`) is not a credential prefix;
@@ -991,5 +1009,30 @@ mod tests {
             let out = redact_text(&input);
             assert!(!out.contains("K7MDENG"), "{out}");
         }
+    }
+
+    #[test]
+    fn spaced_assignments_and_later_json_keys_keep_credential_context() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        for input in [
+            format!("token = {uuid}"),
+            format!("token : {uuid}"),
+            format!("api_key => {uuid}"),
+            format!("password = \"{sha}\""),
+            format!("api_key = \"{uuid}\""),
+            format!("{{\"id\":1,\"access_token\":\"{sha}\"}}"),
+            format!("{{\"id\":1,\"secret\":\"{uuid}\"}}"),
+            format!("{{\"id\":1,\"x-api-key\":\"{uuid}\"}}"),
+        ] {
+            let out = redact_text(&input);
+            assert!(
+                !out.contains(&sha[..16]) && !out.contains(&uuid[..13]),
+                "{out}"
+            );
+        }
+        // ids stay when no credential is named
+        let keep = format!("{{\"id\":1,\"commit\":\"{sha}\",\"session\":\"{uuid}\"}}");
+        assert_eq!(redact_text(&keep), keep);
     }
 }
