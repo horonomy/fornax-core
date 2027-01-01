@@ -10,34 +10,41 @@
 
 use serde_json::Value;
 
-/// A single detector: name (for provenance) + how to spot the value.
-struct Detector {
-    name: &'static str,
-    matches: fn(&str) -> bool,
-}
-
 fn looks_like_github_token(s: &str) -> bool {
     s.starts_with("ghp_") || s.starts_with("gho_") || s.starts_with("ghu_") || s.starts_with("ghs_")
+}
+
+fn is_secret_run_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '+' | '=')
+}
+
+fn is_hex_of_len(s: &str, len: usize) -> bool {
+    s.len() == len && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// `8-4-4-4-12` hex, the UUID text form. Session and event ids are evidence,
+/// not secrets (FORNX-545).
+fn is_uuid(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    parts.len() == 5
+        && [8usize, 4, 4, 4, 12]
+            .iter()
+            .zip(&parts)
+            .all(|(n, p)| is_hex_of_len(p, *n))
 }
 
 fn looks_like_generic_high_entropy_secret(s: &str) -> bool {
     // Long, unbroken alphanumeric-ish run with no spaces — the shape of an
     // API key/token, not natural-language text. Deliberately conservative:
     // false positives (redacting something benign) are far cheaper than
-    // false negatives here.
-    if s.len() < 20 || s.len() > 200 || s.contains(char::is_whitespace) {
+    // false negatives here. There is NO upper length bound: a JWT or any
+    // other long bearer token is exactly the thing to catch (FORNX-545).
+    if s.len() < 20 || s.contains(char::is_whitespace) || !s.chars().all(is_secret_run_char) {
         return false;
     }
-    let alnum_ish = s.chars().all(|c| {
-        c.is_ascii_alphanumeric()
-            || c == '_'
-            || c == '-'
-            || c == '.'
-            || c == '/'
-            || c == '+'
-            || c == '='
-    });
-    if !alnum_ish {
+    // A 40-hex git commit id and a UUID have letters and digits but are
+    // identifiers the Verified/Contradicted claims depend on, not secrets.
+    if is_hex_of_len(s, 40) || is_uuid(s) {
         return false;
     }
     let has_digit = s.chars().any(|c| c.is_ascii_digit());
@@ -59,50 +66,103 @@ fn looks_like_env_secret_assignment(s: &str) -> bool {
     .any(|marker| upper.contains(marker))
 }
 
-fn detectors() -> Vec<Detector> {
-    vec![
-        Detector {
-            name: "github_token",
-            matches: looks_like_github_token,
-        },
-        Detector {
-            name: "env_secret_assignment",
-            matches: looks_like_env_secret_assignment,
-        },
-        Detector {
-            name: "high_entropy_token",
-            matches: looks_like_generic_high_entropy_secret,
-        },
-    ]
+/// Replace credentials embedded in URL userinfo (`scheme://user:secret@host/...`,
+/// `https://x-access-token:<token>@github.com/...`). Everything before the last
+/// `@` of the authority is removed; the rest of the URL is kept.
+fn redact_url_userinfo(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(pos) = rest.find("://") {
+        let (head, tail) = rest.split_at(pos + 3);
+        out.push_str(head);
+        let authority_end = tail
+            .find(|c: char| {
+                c == '/' || c == '?' || c == '#' || c.is_whitespace() || c == '"' || c == '\''
+            })
+            .unwrap_or(tail.len());
+        let (authority, after) = tail.split_at(authority_end);
+        match authority.rfind('@') {
+            Some(at) => {
+                out.push_str("[REDACTED]");
+                out.push_str(&authority[at..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_path_like(run: &str) -> bool {
+    run.starts_with('/') || run.starts_with("./") || run.starts_with("../") || run.starts_with("~/")
+}
+
+/// Redact one maximal run of secret-alphabet characters. A path-like run
+/// (`/usr/...`, `./target/...`) is judged one component at a time so ordinary
+/// paths with digits survive and a secret sitting in a path component is still
+/// caught; any other run is judged whole, because base64 secrets contain `/`.
+fn redact_run(run: &str) -> String {
+    if is_path_like(run) {
+        run.split('/')
+            .map(|component| {
+                if looks_like_generic_high_entropy_secret(component) {
+                    "[REDACTED]"
+                } else {
+                    component
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    } else if looks_like_generic_high_entropy_secret(run) {
+        "[REDACTED]".to_string()
+    } else {
+        run.to_string()
+    }
+}
+
+/// Redact secret-shaped runs inside a whitespace-delimited token. Quotes,
+/// commas, colons, braces and other punctuation split a token into runs, so
+/// `{"api_key":"<secret>"}` and `Bearer <secret>` inside quotes are caught
+/// while the punctuation around them is kept.
+fn redact_token(token: &str) -> String {
+    if looks_like_github_token(token) {
+        return "[REDACTED]".to_string();
+    }
+    let mut out = String::with_capacity(token.len());
+    let mut run = String::new();
+    for c in token.chars() {
+        if is_secret_run_char(c) {
+            run.push(c);
+        } else {
+            if !run.is_empty() {
+                out.push_str(&redact_run(&run));
+                run.clear();
+            }
+            out.push(c);
+        }
+    }
+    if !run.is_empty() {
+        out.push_str(&redact_run(&run));
+    }
+    out
 }
 
 /// Redact recognizable secrets from free-text (e.g. a shell command's
 /// aggregated stdout+stderr). Line-oriented and token-oriented: whole lines
 /// matching an env-assignment shape are fully redacted (the value is on the
-/// same line as its name); otherwise individual whitespace-delimited tokens
-/// that look like a high-entropy secret are replaced in place.
+/// same line as its name); otherwise URL userinfo is removed and each
+/// whitespace-delimited token is scanned for secret-shaped runs.
 pub fn redact_text(input: &str) -> String {
-    let dets = detectors();
     input
         .lines()
         .map(|line| {
-            if dets
-                .iter()
-                .any(|d| d.name == "env_secret_assignment" && (d.matches)(line))
-            {
+            if looks_like_env_secret_assignment(line) {
                 return "[REDACTED: possible secret assignment]".to_string();
             }
-            line.split_whitespace()
-                .map(|tok| {
-                    if dets
-                        .iter()
-                        .any(|d| d.name != "env_secret_assignment" && (d.matches)(tok))
-                    {
-                        "[REDACTED]".to_string()
-                    } else {
-                        tok.to_string()
-                    }
-                })
+            redact_url_userinfo(line)
+                .split_whitespace()
+                .map(redact_token)
                 .collect::<Vec<_>>()
                 .join(" ")
         })
@@ -215,7 +275,6 @@ mod tests {
     const SECRET_43: &str = "zqT9v2Lk8pXwR4nHc7bEaMdJ1sYuF6oQ3iZgN0tKrV5";
 
     #[test]
-    #[ignore = "FORNX-545: not fixed yet"]
     fn redacts_a_token_embedded_in_a_url_userinfo() {
         let out = redact_text("git push https://x-access-token:ghp_abcdefghijklmnopqrstuvwxyz0123456789@github.com/org/repo.git main");
         assert!(!out.contains("ghp_"), "{out}");
@@ -223,7 +282,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "FORNX-545: not fixed yet"]
     fn redacts_a_short_password_in_url_userinfo() {
         let out = redact_text("curl https://user:hunter2@example.com/path?x=1");
         assert!(!out.contains("hunter2"), "{out}");
@@ -231,7 +289,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "FORNX-545: not fixed yet"]
     fn redacts_quoted_and_json_embedded_values() {
         let quoted = redact_text(&format!(
             "curl -H \"Authorization: Bearer {SECRET_43}\" https://example.com"
@@ -243,7 +300,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "FORNX-545: not fixed yet"]
     fn redacts_tokens_longer_than_200_bytes() {
         let jwt = format!(
             "eyJhbGciOiJIUzI1NiJ9.{}.{}",
@@ -257,7 +313,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "FORNX-545: not fixed yet"]
     fn redacts_a_slash_bearing_base64_secret_and_a_secret_path_component() {
         let aws = redact_text("secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY1");
         assert!(!aws.contains("wJalrXUtnFEMI"), "{aws}");
@@ -268,7 +323,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "FORNX-545: not fixed yet"]
     fn preserves_commit_shas_uuids_and_ordinary_paths() {
         let sha = "4f0c2a9b7d1e3a5c6b8d0e2f4a6c8e0b1d3f5a7c";
         assert_eq!(sha.len(), 40);
