@@ -413,7 +413,7 @@ fn token_names_credential(token: &str) -> bool {
 
 /// The identifier run at the end of `text`, ignoring closing quotes and brackets.
 fn trailing_name(text: &str) -> &str {
-    let text = text.trim_end_matches(|c: char| matches!(c, '"' | '\'' | '`' | ']' | ')'));
+    let text = text.trim_end_matches(['"', '\'', '`', ']', ')']);
     let start = text
         .char_indices()
         .rev()
