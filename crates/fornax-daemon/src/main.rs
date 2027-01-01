@@ -1111,7 +1111,7 @@ impl PendingHandoff {
             || self
                 .unknown
                 .values()
-                .any(|deadline| deadline.map_or(true, |d| now < d))
+                .any(|deadline| deadline.is_none_or(|d| now < d))
     }
 }
 
